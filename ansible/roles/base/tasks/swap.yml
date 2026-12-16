@@ -5,12 +5,15 @@
     creates: /swapfile
   register: base_swap_file
 
+# En simulation (--check), fallocate annonce la création sans créer le fichier :
+# les tâches qui en dépendent sont alors sautées.
 - name: Restreindre les droits du fichier de swap
   ansible.builtin.file:
     path: /swapfile
     owner: root
     group: root
     mode: "0600"
+  when: not (ansible_check_mode and base_swap_file.changed)
 
 - name: Formater le swap
   ansible.builtin.command: mkswap /swapfile

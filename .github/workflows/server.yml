@@ -24,6 +24,13 @@ on:
 permissions:
   contents: read
 
+env:
+  # ansible-core importe le support DSA de cryptography, qui le signale comme
+  # obsolète. Sans effet ici (clés ed25519) : on masque ce seul avertissement.
+  # Efficace pour ansible-playbook ; ansible-lint réinitialise les filtres et
+  # l'affiche quand même (simple ligne WARNING, qui ne fait pas échouer le job).
+  PYTHONWARNINGS: "ignore:DSA is deprecated"
+
 jobs:
   lint:
     runs-on: ubuntu-24.04
