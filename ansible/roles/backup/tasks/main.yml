@@ -1,0 +1,20 @@
+---
+# Activé seulement si TOUS les secrets sont fournis, pour ne jamais installer
+# une sauvegarde à moitié configurée.
+- name: Déterminer si la sauvegarde est configurée
+  ansible.builtin.set_fact:
+    backup_enabled: >-
+      {{ backup_restic_password | length > 0
+         and backup_s3_key_id | length > 0
+         and backup_s3_key_secret | length > 0 }}
+
+- name: Sauvegarde non configurée
+  ansible.builtin.debug:
+    msg: >-
+      RESTIC_PASSWORD, GARAGE_BACKUP_KEY_ID ou GARAGE_BACKUP_KEY_SECRET absent :
+      rôle backup ignoré (activé en phase 6).
+  when: not backup_enabled | bool
+
+- name: Installer la sauvegarde
+  ansible.builtin.import_tasks: install.yml
+  when: backup_enabled | bool

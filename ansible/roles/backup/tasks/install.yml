@@ -1,0 +1,58 @@
+---
+- name: Installer restic
+  ansible.builtin.apt:
+    name: restic
+    state: present
+
+- name: Créer les dossiers de sauvegarde
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ backup_user }}"
+    group: "{{ backup_user }}"
+    mode: "0700"
+  loop:
+    - "{{ backup_home }}/bin"
+    - "{{ backup_home }}/backup"
+    - "{{ backup_dump_dir }}"
+
+- name: Installer le fichier d'environnement de la sauvegarde
+  ansible.builtin.template:
+    src: backup.env.j2
+    dest: "{{ backup_home }}/backup/backup.env"
+    owner: "{{ backup_user }}"
+    group: "{{ backup_user }}"
+    mode: "0600"
+  no_log: true
+
+- name: Installer le script de sauvegarde
+  ansible.builtin.template:
+    src: backup.sh.j2
+    dest: "{{ backup_home }}/bin/backup.sh"
+    owner: "{{ backup_user }}"
+    group: "{{ backup_user }}"
+    mode: "0700"
+
+- name: Planifier la sauvegarde quotidienne
+  ansible.builtin.cron:
+    name: backup restic
+    user: "{{ backup_user }}"
+    hour: "{{ backup_cron_hour }}"
+    minute: "{{ backup_cron_minute }}"
+    job: "{{ backup_home }}/bin/backup.sh >> {{ backup_log_file }} 2>&1"
+
+- name: Faire tourner le journal de sauvegarde
+  ansible.builtin.copy:
+    dest: /etc/logrotate.d/backup
+    content: |
+      {{ backup_log_file }} {
+        su {{ backup_user }} {{ backup_user }}
+        weekly
+        rotate 8
+        compress
+        missingok
+        notifempty
+      }
+    owner: root
+    group: root
+    mode: "0644"

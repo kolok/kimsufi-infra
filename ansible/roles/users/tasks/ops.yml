@@ -1,0 +1,25 @@
+---
+# Partagé par bootstrap.yml et site.yml : une seule description d'ops.
+- name: Créer l'utilisateur ops
+  ansible.builtin.user:
+    name: ops
+    groups: [sudo]
+    append: true
+    shell: /bin/bash
+    create_home: true
+
+- name: Sudo sans mot de passe pour ops
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/ops
+    content: "ops ALL=(ALL) NOPASSWD:ALL\n"
+    owner: root
+    group: root
+    mode: "0440"
+    validate: visudo -cf %s
+
+# exclusive : le fichier ne contient que les clés du code (cf. rôle preflight).
+- name: Clés autorisées d'ops (perso et CI)
+  ansible.posix.authorized_key:
+    user: ops
+    key: "{{ (admin_ssh_keys + [ci_ssh_key]) | join('\n') }}"
+    exclusive: true

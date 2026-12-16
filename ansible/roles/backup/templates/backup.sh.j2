@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Géré par Ansible (kimsufi-infra), ne pas modifier à la main.
+# Dumps des bases présentes + volumes, puis restic vers Garage.
+set -Eeuo pipefail
+umask 077
+
+# shellcheck source=/dev/null
+source {{ backup_home }}/backup/backup.env
+
+DUMP_DIR={{ backup_dump_dir | quote }}
+log() { echo "$(date -Is) $*"; }
+
+ping_hc() {
+  [ -n "${BACKUP_HEALTHCHECK_URL:-}" ] || return 0
+  curl -fsS -m 10 --retry 3 -o /dev/null "${BACKUP_HEALTHCHECK_URL}$1" || true
+}
+trap 'log "ÉCHEC (ligne $LINENO)"; ping_hc /fail' ERR
+
+container_running() {
+  docker ps --format '{{ '{{' }}.Names{{ '}}' }}' | grep -qx "$1"
+}
+
+log "Début de la sauvegarde"
+rm -rf "${DUMP_DIR:?}"/*
+
+{% for c in backup_postgres_containers %}
+if container_running {{ c.name | quote }}; then
+  log "Dump PostgreSQL : {{ c.name }}"
+  docker exec {{ c.name | quote }} pg_dumpall -U {{ c.user | quote }} | gzip > "$DUMP_DIR/{{ c.name }}.sql.gz"
+else
+  log "Conteneur {{ c.name }} absent, ignoré"
+fi
+{% endfor %}
+
+{% for c in backup_mariadb_containers %}
+if container_running {{ c.name | quote }}; then
+  log "Dump MariaDB : {{ c.name }}"
+  docker exec {{ c.name | quote }} sh -c 'exec mariadb-dump --all-databases --single-transaction --routines --events -uroot -p"$MARIADB_ROOT_PASSWORD"' \
+    | gzip > "$DUMP_DIR/{{ c.name }}.sql.gz"
+else
+  log "Conteneur {{ c.name }} absent, ignoré"
+fi
+{% endfor %}
+
+{% for v in backup_docker_volumes %}
+if docker volume inspect {{ v | quote }} > /dev/null 2>&1; then
+  log "Archive du volume : {{ v }}"
+  docker run --rm -v {{ v | quote }}:/data:ro busybox tar -C /data -cf - . > "$DUMP_DIR/volume-{{ v }}.tar"
+else
+  log "Volume {{ v }} absent, ignoré"
+fi
+{% endfor %}
+
+if ! restic cat config > /dev/null 2>&1; then
+  log "Initialisation du dépôt restic"
+  restic init
+fi
+
+log "restic backup"
+restic backup --host kimsufi --tag daily "$DUMP_DIR"
+
+log "restic forget --prune"
+restic forget --host kimsufi {{ backup_retention }} --prune
+
+log "restic check"
+restic check
+
+ping_hc ""
+log "Sauvegarde terminée"

@@ -1,0 +1,25 @@
+---
+# Refuse de tourner si la configuration est incomplète : les rôles suivants
+# remplacent les clés autorisées (exclusive), une clé invalide bloquerait tout accès.
+- name: Vérifier les clés SSH de group_vars
+  ansible.builtin.assert:
+    that:
+      - admin_ssh_keys | length > 0
+      - ci_ssh_key | length > 0
+      - (admin_ssh_keys + [ci_ssh_key]) | select('search', 'AAAA\\.\\.\\.') | list | length == 0
+      - (admin_ssh_keys + [ci_ssh_key]) | select('match', '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\\S+) AAAA') | list | length
+        == (admin_ssh_keys + [ci_ssh_key]) | length
+    fail_msg: "Clés SSH manquantes, invalides ou restées en exemple dans group_vars/all.yml"
+    quiet: true
+
+- name: Vérifier le système (Ubuntu 26.04 amd64)
+  ansible.builtin.assert:
+    that:
+      - ansible_facts['distribution'] == 'Ubuntu'
+      - ansible_facts['distribution_version'] is version('26.04', '>=')
+      - ansible_facts['distribution_version'] is version('26.05', '<')
+      - ansible_facts['architecture'] == 'x86_64'
+    fail_msg: >-
+      Système inattendu : {{ ansible_facts['distribution'] }} {{ ansible_facts['distribution_version'] }}
+      {{ ansible_facts['architecture'] }} (attendu Ubuntu 26.04 x86_64)
+    quiet: true

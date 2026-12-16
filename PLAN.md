@@ -1,0 +1,287 @@
+# Plan d'exécution — kimsufi-infra
+
+## Objectif
+
+Héberger sur le Kimsufi deux applications et leurs bases :
+
+- **mydoc** : Next.js et PostgreSQL, sur `mydoc.oudard.org`.
+- **techilearned.com** : WordPress et MariaDB, migré depuis son hébergement actuel.
+
+Tout est décrit dans le dépôt `kimsufi-infra` et déployé par GitHub Actions, avec une brique par workflow :
+
+| Brique | Rôle | Outil | Workflow |
+|---|---|---|---|
+| 1. Serveur | système, Docker, utilisateurs, SSH, pare-feu, swap | Ansible | `server.yml` |
+| 2. Garage | stockage S3 local pour les sauvegardes | Kamal (service annexe) | `garage.yml` |
+| 3. Sauvegardes | dumps et fichiers, chiffrés par restic vers Garage | Ansible et cron | `backup.yml` |
+| 4. mydoc | appli, serveur collab, Postgres | Kamal | `deploy-app.yml` |
+| 5. techilearned | WordPress, MariaDB | Kamal | `build-techilearned.yml` |
+
+Les sauvegardes passent après la création des deux bases, et la bascule DNS de techilearned.com vient en dernier, une fois les sauvegardes testées.
+
+## Fiche du serveur
+
+| Élément | Valeur |
+| --- | --- |
+| IP | `54.39.105.226` |
+| Nom d'hôte | `ks.oudard.org` |
+| Système | Ubuntu 26.04 LTS (`resolute`), amd64, RAID 1 logiciel, 8 cœurs, 31 Gio de RAM |
+| Clé SSH perso | `~/.ssh/id_ed25519_kimsufi` (avec phrase de passe) : OVH, `ops`, `deploy`, `backup-sync` |
+| Clé SSH CI | `~/.ssh/id_ed25519_kimsufi_ci` (sans phrase de passe) : secret `DEPLOY_SSH_KEY`, `deploy` et `ops` |
+
+## Instruction d'exécution du plan
+
+A chaque étape, tu mets à jour le README.md avec les explications
+
+---
+
+## Phase 0 : préparation (≈ 1 h)
+
+1. **Installer Ansible sur ton poste** avec `brew install ansible` ou `pipx install --include-deps ansible`. Un simple `pip install` est refusé par le Python de macOS (erreur « externally-managed-environment »).
+2. **Paires de clés SSH**, toutes en **ed25519** (fait) :
+   - **perso** : `~/.ssh/id_ed25519_kimsufi`, **avec** phrase de passe. C'est la seule qu'on donne à OVH à l'installation, et celle avec laquelle tu te connectes en `ubuntu`, puis en `ops` et `deploy`. Sur macOS, `ssh-add --apple-use-keychain ~/.ssh/id_ed25519_kimsufi` évite de retaper la phrase de passe ;
+   - **ci** : `~/.ssh/id_ed25519_kimsufi_ci`, **sans** phrase de passe, pour GitHub Actions. Le contenu de la clé privée va dans le secret `DEPLOY_SSH_KEY` ;
+   - **sync** : pas de clé dédiée, la synchronisation des sauvegardes utilise la clé perso. Sur le serveur, l'utilisateur `backup-sync` l'accepte avec des options restrictives (tunnel vers Garage uniquement), indépendamment des droits qu'elle a sur `ops`. Conséquence : la tâche planifiée tourne sur ton Mac, dans ta session, avec la clé chargée dans le trousseau. Si un jour la synchro part sur une autre machine (NAS, Raspberry Pi), lui créer une clé à elle plutôt que d'y copier la clé perso.
+
+   Seules les clés **publiques** (`.pub`) vont dans OVH et dans `group_vars/all.yml`. La clé `ci` n'est pas donnée à OVH : c'est Ansible qui l'installe.
+3. **Créer l'environnement GitHub `production`** dans `kimsufi-infra`. Pour l'instant, n'y mettre que ce qui sert aux phases 1 et 2 : la variable `SERVER_IP` (`54.39.105.226`) et le secret `DEPLOY_SSH_KEY` (contenu de `~/.ssh/id_ed25519_kimsufi_ci`). Les autres secrets seront ajoutés au moment où chaque brique en a besoin, pour qu'aucun rôle ne s'active trop tôt avec des valeurs incomplètes.
+4. **Générer les mots de passe des bases en hexadécimal** (`openssl rand -hex 32`). Ils vont dans des URL de connexion, où les caractères `/`, `+`, `@` ou `=` posent problème.
+5. **Garder une copie du futur `RESTIC_PASSWORD` hors de GitHub**, par exemple dans un gestionnaire de mots de passe.
+
+## Phase 1 : installation du système (≈ 30 min, dans le manager OVH)
+
+1. Installer Ubuntu 26.04 LTS (c'est la version installée ; le plan visait 24.04 au départ, le code a été adapté), en RAID 1 logiciel s'il y a deux disques. Les champs du formulaire :
+
+   | Champ | Valeur | Pourquoi |
+   | --- | --- | --- |
+   | **Nom d'hôte** | `ks.oudard.org` (ou `srv1.oudard.org`) | Un FQDN sur un domaine que tu contrôles, qui nomme la machine et pas une appli : mydoc et techilearned ne sont que des sites hébergés dessus, et changeront peut-être de serveur un jour. |
+   | **Clé SSH** | le contenu de `~/.ssh/id_ed25519_kimsufi.pub` (une ligne `ssh-ed25519 AAAA… commentaire`) | Elle est posée pour l'utilisateur `ubuntu`. C'est elle que `bootstrap.yml` utilise. |
+   | **Cloud-init Config Drive Metadata** | **vide** | Tout ce que cloud-init pourrait faire (utilisateurs, paquets, clés) est déjà décrit dans Ansible. Le mettre aussi ici créerait une deuxième source de vérité, non versionnée et rejouée à chaque réinstallation. |
+   | **Script de post-installation** | **vide** | Même raison : il s'exécute une seule fois, hors du dépôt, et ses erreurs ne sont visibles nulle part. Le moindre réglage (swap, fuseau, paquets) appartient au rôle `base`. |
+
+   Le serveur doit sortir de l'installation dans l'état le plus nu possible : c'est ce qui permet de rejouer `bootstrap.yml` puis `site.yml` après n'importe quelle réinstallation et d'obtenir le même résultat.
+2. **Partitionnement : une seule partition utile, `/`, sur tout l'espace.** C'est le choix le plus simple pour un serveur mono-usage : Docker stocke tout (images, volumes des bases, Garage) sous `/var/lib/docker`, et un disque découpé finit toujours par avoir une partition pleine à côté d'une partition vide.
+   - Dans le partitionnement personnalisé du formulaire OVH, supprimer `/home`, `/var` ou toute autre grosse partition proposée par défaut, et étendre `/` à « tout l'espace restant ».
+   - Garder ce qu'OVH impose : la partition EFI (`/boot/efi`, créée d'office en UEFI) et `/boot` s'il refuse de l'enlever. Elles ne font que quelques centaines de Mo.
+   - **Pas de partition de swap** : le swap est un fichier `/swapfile` créé par le rôle `base`. Sa taille est dans le code et peut changer sans repartitionner.
+   - Avec deux disques, choisir RAID 1 pour `/` : le résultat reste une seule partition, en miroir sur les deux disques.
+   - Disposition réelle sur ce serveur (2 × ~420 Gio) : `/boot` 1 Gio en RAID 1, `/` (410 Gio, `/dev/md3`) en RAID 1, et la partition swap d'OVH (2 × 512 Mio, hors RAID) **conservée**. Le fichier `/swapfile` du rôle `base` s'y ajoute.
+3. Vérifier l'utilisateur par défaut avec `ssh -i ~/.ssh/id_ed25519_kimsufi ubuntu@54.39.105.226`. Sur les modèles OVH, c'est en général `ubuntu`, et root est désactivé.
+4. Récupérer l'empreinte du serveur avec `ssh-keyscan 54.39.105.226` (et `ssh-keyscan ks.oudard.org` une fois le DNS propagé, pour que les deux noms soient reconnus). La comparer à ce qu'affiche `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` dans ta session, puis la mettre dans le secret `SSH_KNOWN_HOSTS`. Chaque réinstallation change cette empreinte.
+5. DNS : créer des enregistrements A vers `54.39.105.226` pour `ks.oudard.org` (le nom d'hôte), `mydoc.oudard.org` et `techi-test.oudard.org` dès maintenant, pour laisser le temps à la propagation. Optionnel : régler le reverse DNS de l'IP sur `ks.oudard.org` dans le manager OVH (rubrique IP).
+6. Sur ton poste, ajouter dans `~/.ssh/config` :
+
+   ```ssh-config
+   Host ks
+     HostName 54.39.105.226
+     IdentityFile ~/.ssh/id_ed25519_kimsufi
+     IdentitiesOnly yes
+     AddKeysToAgent yes
+     UseKeychain yes
+   ```
+
+   Puis `ssh ubuntu@ks`, `ssh ops@ks`, etc. `IdentitiesOnly` évite que l'agent propose d'abord d'autres clés : au-delà de quelques refus, sshd coupe la connexion et fail2ban peut te bannir.
+
+Tant que le serveur est vide, un échec ne coûte qu'une réinstallation : on peut tester sur la vraie machine sans crainte.
+
+---
+
+## Phase 2 : coder la brique 1 (Ansible)
+
+### 2.1 Structure du dossier
+
+```
+ansible/
+  ansible.cfg
+  requirements.yml        # collections community.general et ansible.posix
+  inventory.yml
+  group_vars/all.yml      # clés publiques, fuseau, taille du swap…
+  bootstrap.yml           # premier passage uniquement, en tant qu'ubuntu
+  site.yml                # tous les passages suivants, en tant qu'ops
+  roles/
+    preflight/            # vérifications avant toute modification
+    base/
+    docker/
+    users/                # utilisateurs, puis durcissement SSH
+    firewall/
+    backup/               # écrit maintenant, activé en phase 6
+```
+
+### 2.2 Séparer le premier passage des suivants
+
+Le premier passage est le seul à se connecter en `ubuntu`, et c'est lui qui retire cet accès. Le mélanger avec les passages normaux est la principale source de blocage, d'où deux playbooks :
+
+- **`bootstrap.yml`**, joué une seule fois depuis ton poste :
+
+  ```bash
+  ansible-playbook bootstrap.yml -e ansible_user=ubuntu
+  ```
+
+  Il crée `ops` (groupe sudo, sudo sans mot de passe dans `/etc/sudoers.d/ops`, avec `validate: visudo -cf %s`) et installe ses clés autorisées. Rien d'autre : il ne touche pas encore à SSH.
+
+- **`site.yml`**, joué ensuite toujours en tant qu'`ops`, depuis ton poste ou depuis la CI. C'est lui qui durcit SSH et retire l'accès à `ubuntu`.
+
+Dans l'inventaire, mettre `ansible_user: ops`. Une valeur définie dans l'inventaire passe avant l'option `-u` de la ligne de commande : pour forcer un autre utilisateur, il faut `-e ansible_user=...`.
+
+Avant de lancer `site.yml`, vérifier `ssh ops@IP` puis `sudo -v`. Si ça ne marche pas, l'accès `ubuntu` est encore là pour corriger.
+
+### 2.3 Rôle `preflight` : refuser de tourner si la config est incomplète
+
+Joué en premier dans les deux playbooks. Il contient des `ansible.builtin.assert` qui vérifient :
+
+- qu'aucune clé de `group_vars` n'est restée en exemple (aucune ne contient `AAAA...`) et que la liste des clés admin n'est pas vide ;
+- que le système est bien Ubuntu 26.04 en amd64 (`ansible_distribution_version`, `ansible_architecture`).
+
+```yaml
+- ansible.builtin.assert:
+    that:
+      - admin_ssh_keys | length > 0
+      - (admin_ssh_keys + [ci_ssh_key]) | select('search', 'AAAA\\.\\.\\.') | list | length == 0
+    fail_msg: "Clés SSH manquantes ou restées en exemple dans group_vars/all.yml"
+```
+
+Ces quelques lignes évitent de remplacer les clés d'`ops` par des valeurs invalides, ce qui bloquerait tout accès au serveur.
+
+### 2.4 Rôle `base`
+
+- **Paquets** : `ca-certificates`, `curl`, `ufw`, `fail2ban`, `unattended-upgrades`, `rsync`, `htop`.
+- **Mise à niveau complète** (`apt upgrade: dist`) : derrière un tag (`tags: [upgrade, never]`), pour qu'elle ne tourne qu'à la demande. Sinon, chaque push sur `ansible/**` met la prod à niveau : une mise à jour de `containerd` redémarre tous les conteneurs, et une mise à jour du noyau reste en attente de redémarrage.
+- **Mises à jour de sécurité automatiques** : configurer `/etc/apt/apt.conf.d/20auto-upgrades`. C'est ce mécanisme qui gère les correctifs au quotidien, pas Ansible.
+- **Fuseau horaire** avec `community.general.timezone`.
+- **Swap** : `fallocate` avec `creates: /swapfile`, puis `mkswap` et `swapon` seulement si le fichier vient d'être créé (`when: <résultat>.changed`), et enfin `ansible.posix.mount` pour le rendre permanent. Vérifier d'abord si le modèle OVH a déjà créé une partition de swap.
+- **fail2ban** : démarré et activé. La configuration par défaut protège SSH. Des essais ratés depuis ton IP pendant la mise au point peuvent te faire bannir quelques minutes.
+
+### 2.5 Rôle `docker`
+
+- Dépôt officiel Docker : clé dans `/etc/apt/keyrings/docker.asc`, puis le dépôt avec `signed-by`, sans l'ancien `apt-key`.
+- Paquets `docker-ce`, `docker-ce-cli`, `containerd.io` et `docker-buildx-plugin`.
+- `/etc/docker/daemon.json` avec la rotation des logs (`max-size`, `max-file`), et un handler `Restart docker`. Après la mise en service, toute modification de ce fichier redémarre tous les conteneurs.
+- Ce rôle passe **avant** `users` : le groupe `docker` doit exister au moment de créer `deploy`.
+
+### 2.6 Rôle `users`
+
+- **`ops`** : déjà créé par le bootstrap. Ce rôle le maintient, pour que la configuration reste décrite dans le code.
+- **`deploy`** : groupe `docker`, sans sudo. Clés autorisées : la tienne et celle de la CI. C'est l'utilisateur de Kamal.
+- **`backup-sync`** : shell `/usr/sbin/nologin`. Sa clé autorisée est ta clé perso (pas de clé de synchro dédiée), et elle porte les options `restrict,port-forwarding,permitopen="127.0.0.1:3900"` : elle ne permet qu'un tunnel vers Garage.
+- **`authorized_key` avec `exclusive: true`** : le fichier ne contient que ce qui est dans le code. C'est voulu, et c'est pour ça que les vérifications de `preflight` sont indispensables.
+- **Durcissement SSH**, dans `/etc/ssh/sshd_config.d/10-hardening.conf` :
+
+  ```
+  PasswordAuthentication no
+  KbdInteractiveAuthentication no
+  PermitRootLogin no
+  AllowUsers ops deploy backup-sync
+  ```
+
+  Le préfixe `10-` compte : sshd garde la première valeur rencontrée, et `50-cloud-init.conf` peut réactiver l'authentification par mot de passe.
+
+- **Valider avant de recharger** : une tâche `command: sshd -t` (avec `changed_when: false`) juste après la copie du fichier, puis seulement le handler `reload ssh`. Une config invalide fait échouer le playbook au lieu de casser sshd.
+- **Ubuntu (depuis 24.04)** active SSH par socket (`ssh.socket`). Vérifier que le handler recharge bien le service actif, sans échouer sur un service considéré comme inactif.
+
+### 2.7 Rôle `firewall`
+
+- ufw : SSH, 80 et 443 autorisés en entrée, tout le reste refusé, puis activation. L'autorisation de SSH doit être posée **avant** l'activation.
+- **Docker contourne ufw pour les ports publiés.** Règle à tenir dans tout le dépôt : seul le proxy de Kamal publie des ports (80 et 443). Les bases et Garage ne publient rien, ou seulement sur `127.0.0.1`. Le noter en commentaire dans le rôle.
+
+### 2.8 Rôle `backup` (écrit maintenant, activé en phase 6)
+
+- **Condition d'activation** : il ne s'installe que si **tous** ses secrets sont fournis (`RESTIC_PASSWORD` et les deux clés Garage), pas seulement le mot de passe restic. Sinon, il affiche un message et ne fait rien.
+- **Contenu** : le script de sauvegarde dans le dossier de `deploy`, un fichier d'environnement en `0600` installé avec `no_log: true`, le cron de 3 h 30 au nom de `deploy`, et un logrotate pour le journal.
+- **Le script** :
+  - ne fait un dump que pour les bases dont le conteneur existe, pour pouvoir tourner avant que les deux applis soient déployées ;
+  - initialise le dépôt restic s'il n'existe pas ;
+  - enchaîne `backup`, `forget --prune` et `check` ;
+  - pingue healthchecks.io seulement si tout a réussi.
+- **Les secrets** sont lus avec `lookup('env', ...)` : la CI les fournit comme variables d'environnement, rien n'est commité.
+
+### 2.9 Tester avant le serveur
+
+1. `ansible-lint` et `ansible-playbook --syntax-check`, en local et dans la CI, à chaque push.
+2. Premier vrai test sur le serveur vide. Seul le bootstrap passe par le poste, tout le reste passe par la CI :
+   1. **Terminal A**, session de secours, à garder ouverte jusqu'à la fin : `ssh ubuntu@ks`.
+   2. **Terminal B**, bootstrap : `cd ansible && ansible-playbook bootstrap.yml -e ansible_user=ubuntu --diff`.
+   3. **Terminal B**, vérification : `ssh ops@ks 'sudo -n true && echo SUDO_OK'`.
+   4. Vérifier les secrets de l'environnement `production` : `DEPLOY_SSH_KEY` et `SSH_KNOWN_HOSTS`.
+   5. Pousser sur `main` : le workflow `server.yml` lance le lint, puis `site.yml --diff` en tant qu'`ops`.
+   6. **Terminal B**, une fois le workflow vert : `ssh ops@ks true && ssh deploy@ks docker ps && echo ACCES_OK`. Seulement après, fermer le terminal A.
+3. **Vérifier que le playbook est idempotent** : relancer le workflow à la main (onglet Actions, « Run workflow »). Le récapitulatif doit afficher `changed=0`. Toute tâche encore en « changed » est à corriger (souvent une tâche `command` ou `shell` sans `creates` ni `changed_when`).
+4. Une fois en service, `--check --diff` sert de simulation avant chaque modification. Sur un serveur vide, il échoue sur Docker (le dépôt n'est pas encore ajouté), c'est normal.
+
+### 2.10 Workflow `server.yml`
+
+- Déclenchement sur les push vers `ansible/**`, et à la main (`workflow_dispatch`) avec deux entrées : les tags à jouer et une case pour le mode simulation.
+- Étapes :
+  1. checkout ;
+  2. installation d'Ansible ;
+  3. `ansible-galaxy collection install -r requirements.yml` ;
+  4. agent SSH chargé avec `DEPLOY_SSH_KEY` ;
+  5. écriture de `SSH_KNOWN_HOSTS` dans `~/.ssh/known_hosts` ;
+  6. `ansible-playbook site.yml --diff`.
+
+  Garder `host_key_checking` actif.
+- Il ne joue que `site.yml`, jamais le bootstrap.
+- **Verrou commun** `concurrency: kimsufi` sur tous les workflows. Limite de GitHub : un seul run peut attendre dans le groupe. Si un troisième arrive, celui qui attendait est annulé sans bruit. Après plusieurs déclenchements rapprochés, vérifier l'onglet Actions.
+
+Quand tout est validé, poser un tag git (`brique-1-ok`) et ne plus passer par le poste pour cette brique, sauf dépannage.
+
+---
+
+## Phase 3 : brique 2, Garage
+
+1. Ajouter les secrets `GARAGE_RPC_SECRET` (`openssl rand -hex 32`), `GARAGE_ADMIN_TOKEN` et `GHCR_READ_TOKEN` (avec un rappel pour son expiration).
+2. Lancer le workflow Garage avec l'action `boot`. L'API S3 ne doit être publiée que sur `127.0.0.1:3900`.
+3. Initialiser Garage une fois depuis ton poste : layout, bucket `backups`, clé `backup-writer` en lecture et écriture, clé `home-sync` en lecture seule. Les clés s'affichent dans ton terminal, pas dans les logs de la CI.
+4. Avant de fixer la version de Garage dans le code, vérifier le dernier tag stable et la syntaxe des commandes qui va avec.
+
+## Phase 4 : brique 4, mydoc
+
+1. Dans le dépôt mydoc : ajouter le Dockerfile et le workflow de release, et `workflow_call:` dans `ci.yml`. Prévoir `secrets: inherit` si les tests utilisent des secrets ; les tests tourneront deux fois si `ci.yml` se déclenche déjà sur `main`.
+2. Ajouter les secrets `MYDOC_*` dans `kimsufi-infra`. Pour ProConnect, une valeur bidon tant que les vraies ne sont pas disponibles.
+3. **Pousser sur `main` sans le token de déclenchement** : l'image est publiée, mais aucun déploiement ne part.
+4. Premier déploiement à la main, avec le sha et `setup = true`. Kamal installe son proxy, démarre Postgres et lance l'appli.
+5. **Ajouter ensuite seulement `INFRA_DISPATCH_TOKEN`** dans le dépôt mydoc. À partir de là, chaque push déploie automatiquement.
+6. Tester le site, puis l'édition à deux navigateurs pour la collaboration en temps réel (route `/collab`).
+
+## Phase 5 : brique 5, techilearned (jusqu'à la répétition)
+
+1. Exporter le site d'origine : dump de la base, `wp-content`, préfixe des tables, clés et salts de `wp-config.php`. Les mettre dans les secrets `TECHI_*`.
+2. Construire l'image, puis lancer **directement** le déploiement manuel avec `setup = true`, sans attendre un échec : un healthcheck sur un fichier statique passerait même sans base.
+3. Importer la base :
+   - si le site d'origine tourne sous MySQL 8, remplacer d'abord la collation `utf8mb4_0900_ai_ci` dans le dump, que MariaDB refuse ;
+   - importer uniquement `wp-content`, jamais l'ancien `wp-config.php` ;
+   - les fichiers doivent appartenir à `www-data` (identifiant 33).
+4. Répéter sur `techi-test.oudard.org` avec `wp search-replace`, via l'image `wordpress:cli` (WP-CLI n'est pas dans l'image WordPress). Écrire ces commandes dans un script du dépôt pour pouvoir les rejouer le jour J.
+5. Vérifier que tous les plugins marchent sous PHP 8.3.
+
+## Phase 6 : brique 3, sauvegardes
+
+1. Ajouter les secrets `RESTIC_PASSWORD`, `GARAGE_BACKUP_KEY_ID`, `GARAGE_BACKUP_KEY_SECRET` et `BACKUP_HEALTHCHECK_URL`.
+2. Lancer le workflow Sauvegardes avec `install`, puis `run-now`, puis `snapshots`.
+3. Chez toi :
+   - configurer rclone avec la clé Garage `home-sync`, à travers le tunnel SSH ouvert par `backup-sync@54.39.105.226` avec `~/.ssh/id_ed25519_kimsufi` (`ssh -N -L 3900:127.0.0.1:3900 backup-sync@54.39.105.226`) ;
+   - planifier la synchronisation une fois par jour, loin de la fenêtre 3 h 30 à 4 h 30 ;
+   - ajouter un deuxième ping healthchecks.io à la fin.
+4. **Tester une restauration des deux bases** depuis la copie locale, dans des bases de test.
+
+## Phase 7 : bascule de techilearned.com
+
+1. Vérifier où sont gérés la zone DNS et les e-mails du domaine. S'ils sont chez l'hébergeur actuel, ne pas résilier à l'aveugle.
+2. Regarder le TTL actuel avec `dig`. Le baisser à 300 s au moins une durée de TTL avant la bascule.
+3. Le jour J :
+   - geler l'ancien site ;
+   - refaire un export frais et le réimporter, sans remplacement de domaine ;
+   - faire pointer `techilearned.com` et `www` vers le Kimsufi.
+4. Vérifier que les certificats HTTPS sont bien émis (à la première requête).
+5. Ensuite :
+   - retirer `techi-test` de la config et redéployer ;
+   - installer un plugin SMTP pour les e-mails ;
+   - garder l'ancien hébergement une semaine.
+
+---
+
+## Points d'attention
+
+- **La vraie sauvegarde est la copie locale.** Garage est sur le même disque que la prod. Les deux alertes healthchecks.io, côté serveur et côté maison, sont indispensables, et un Mac en veille ne lance pas ses tâches.
+- **Au premier passage Ansible, garder la session ouverte** jusqu'à avoir vérifié l'accès `ops` depuis un autre terminal.
+- **Poser un tag git chaque fois qu'une brique est validée**, pour pouvoir revenir à une version qui marchait.
+- **Penser à l'expiration des tokens GitHub.** Le jour où l'un expire, les déploiements échouent sans prévenir.

@@ -1,0 +1,18 @@
+---
+# Tous les passages après le bootstrap, en tant qu'ops (poste ou CI).
+- name: Serveur kimsufi
+  hosts: all
+  become: true
+  roles:
+    - role: preflight
+      tags: [always]
+    - role: base
+      tags: [base]
+    - role: docker # avant users : le groupe docker doit exister pour deploy
+      tags: [docker]
+    - role: users
+      tags: [users]
+    - role: firewall
+      tags: [firewall]
+    - role: backup
+      tags: [backup]

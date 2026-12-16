@@ -1,0 +1,98 @@
+name: Serveur (Ansible)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ansible/**"
+      - ".github/workflows/server.yml"
+  pull_request:
+    paths:
+      - "ansible/**"
+      - ".github/workflows/server.yml"
+  workflow_dispatch:
+    inputs:
+      tags:
+        description: "Tags à jouer (ex. base,docker ; vide = tout ; upgrade = mise à niveau)"
+        required: false
+        default: ""
+      check:
+        description: "Mode simulation (--check)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ansible
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Installer Ansible et ansible-lint
+        run: |
+          pipx install --include-deps ansible
+          pipx install ansible-lint
+          ansible-galaxy collection install -r requirements.yml
+
+      - name: Vérifier la syntaxe
+        run: |
+          ansible-playbook --syntax-check bootstrap.yml
+          ansible-playbook --syntax-check site.yml
+
+      - name: ansible-lint
+        run: ansible-lint
+
+  deploy:
+    needs: lint
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    environment: production
+    # Verrou commun à tous les workflows du serveur. Limite GitHub : un seul run
+    # peut attendre ; un troisième annule celui qui attendait.
+    concurrency:
+      group: kimsufi
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: ansible
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Installer Ansible
+        run: |
+          pipx install --include-deps ansible
+          ansible-galaxy collection install -r requirements.yml
+
+      - name: Charger la clé SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$SSH_KNOWN_HOSTS" || { echo "::error::Secret SSH_KNOWN_HOSTS manquant"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+      - name: ansible-playbook site.yml
+        env:
+          ANSIBLE_FORCE_COLOR: "1"
+          TAGS: ${{ inputs.tags }}
+          CHECK: ${{ inputs.check }}
+          # Secrets du rôle backup : vides tant qu'ils ne sont pas créés (rôle ignoré).
+          RESTIC_PASSWORD: ${{ secrets.RESTIC_PASSWORD }}
+          GARAGE_BACKUP_KEY_ID: ${{ secrets.GARAGE_BACKUP_KEY_ID }}
+          GARAGE_BACKUP_KEY_SECRET: ${{ secrets.GARAGE_BACKUP_KEY_SECRET }}
+          BACKUP_HEALTHCHECK_URL: ${{ secrets.BACKUP_HEALTHCHECK_URL }}
+        run: |
+          args=(--diff)
+          if [ -n "$TAGS" ]; then args+=(--tags "$TAGS"); fi
+          if [ "$CHECK" = "true" ]; then args+=(--check); fi
+          ansible-playbook site.yml "${args[@]}"

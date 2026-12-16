@@ -1,0 +1,62 @@
+---
+- name: Installer les paquets de base
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - curl
+      - ufw
+      - fail2ban
+      - python3-systemd # backend systemd de fail2ban
+      - unattended-upgrades
+      - rsync
+      - htop
+      - util-linux-extra # hwclock, requis par community.general.timezone
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
+
+# Uniquement à la demande (--tags upgrade) : une mise à jour de containerd
+# redémarre tous les conteneurs, une mise à jour du noyau attend un reboot.
+- name: Mise à niveau complète du système
+  ansible.builtin.apt:
+    upgrade: dist
+    update_cache: true
+  tags: [upgrade, never]
+
+- name: Activer les mises à jour de sécurité automatiques
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+      APT::Periodic::AutocleanInterval "7";
+    owner: root
+    group: root
+    mode: "0644"
+
+- name: Régler le fuseau horaire
+  community.general.timezone:
+    name: "{{ timezone }}"
+
+- name: Swap
+  ansible.builtin.import_tasks: swap.yml
+
+- name: Configurer fail2ban pour SSH (journal systemd)
+  ansible.builtin.copy:
+    dest: /etc/fail2ban/jail.d/sshd.local
+    content: |
+      [sshd]
+      enabled = true
+      backend = systemd
+      maxretry = 5
+      bantime = 10m
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart fail2ban
+
+- name: Démarrer fail2ban
+  ansible.builtin.service:
+    name: fail2ban
+    state: started
+    enabled: true

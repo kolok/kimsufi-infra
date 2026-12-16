@@ -1,0 +1,31 @@
+---
+# Secrets lus dans l'environnement (fournis par la CI), jamais commités.
+backup_restic_password: "{{ lookup('env', 'RESTIC_PASSWORD') }}"
+backup_s3_key_id: "{{ lookup('env', 'GARAGE_BACKUP_KEY_ID') }}"
+backup_s3_key_secret: "{{ lookup('env', 'GARAGE_BACKUP_KEY_SECRET') }}"
+backup_healthcheck_url: "{{ lookup('env', 'BACKUP_HEALTHCHECK_URL') }}"
+
+# Garage n'est publié que sur 127.0.0.1:3900.
+backup_restic_repository: s3:http://127.0.0.1:3900/backups
+backup_s3_region: garage
+
+backup_user: deploy
+backup_home: /home/{{ backup_user }}
+backup_dump_dir: "{{ backup_home }}/backup/dumps"
+backup_log_file: "{{ backup_home }}/backup/backup.log"
+
+backup_cron_hour: "3"
+backup_cron_minute: "30"
+
+# Conteneurs de bases (noms Kamal : <service>-<accessoire>).
+# Un conteneur absent est ignoré : le script peut tourner avant les déploiements.
+backup_postgres_containers:
+  - name: mydoc-db
+    user: postgres
+backup_mariadb_containers:
+  - name: techilearned-db
+
+# Volumes Docker à archiver (ex. wp-content), complétés en phase 5.
+backup_docker_volumes: []
+
+backup_retention: --keep-daily 7 --keep-weekly 4 --keep-monthly 6

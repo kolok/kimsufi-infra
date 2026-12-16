@@ -1,0 +1,66 @@
+---
+- name: Utilisateur ops
+  ansible.builtin.import_tasks: ops.yml
+
+# --- deploy : utilisateur de Kamal, groupe docker, sans sudo -------------------
+- name: Créer l'utilisateur deploy
+  ansible.builtin.user:
+    name: deploy
+    groups: [docker]
+    append: true
+    shell: /bin/bash
+    create_home: true
+
+- name: Clés autorisées de deploy (perso et CI)
+  ansible.posix.authorized_key:
+    user: deploy
+    key: "{{ (admin_ssh_keys + [ci_ssh_key]) | join('\n') }}"
+    exclusive: true
+
+# --- backup-sync : uniquement un tunnel vers Garage ----------------------------
+- name: Créer l'utilisateur backup-sync
+  ansible.builtin.user:
+    name: backup-sync
+    shell: /usr/sbin/nologin
+    create_home: true
+
+- name: Clés autorisées de backup-sync (tunnel vers 127.0.0.1:3900 seulement)
+  ansible.posix.authorized_key:
+    user: backup-sync
+    key: "{{ backup_sync_ssh_keys | join('\n') }}"
+    key_options: 'restrict,port-forwarding,permitopen="127.0.0.1:3900"'
+    exclusive: true
+
+# --- Durcissement SSH -------------------------------------------------------------
+# Préfixe 10- : sshd garde la première valeur lue, et 50-cloud-init.conf
+# peut réactiver l'authentification par mot de passe.
+# AllowUsers retire l'accès à ubuntu (utilisé seulement par le bootstrap).
+- name: Durcir la configuration SSH
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-hardening.conf
+    content: |
+      # Géré par Ansible (kimsufi-infra), ne pas modifier à la main.
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin no
+      AllowUsers ops deploy backup-sync
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload ssh
+
+# Avec l'activation par socket, /run/sshd peut ne pas exister tant que
+# ssh.service n'a pas démarré, et sshd -t échoue alors à tort.
+- name: Créer le dossier de séparation des privilèges de sshd
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Si la config est invalide, le playbook s'arrête ici et le handler ne
+# recharge pas sshd : le démon en cours garde l'ancienne config.
+- name: Valider la configuration SSH
+  ansible.builtin.command: sshd -t
+  changed_when: false

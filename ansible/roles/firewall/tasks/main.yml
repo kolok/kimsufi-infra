@@ -1,0 +1,27 @@
+---
+# ATTENTION : Docker contourne ufw pour les ports publiés (règles iptables
+# ajoutées avant celles d'ufw). Règle pour tout le dépôt : seul le proxy de
+# Kamal publie des ports (80 et 443). Les bases et Garage ne publient rien,
+# ou seulement sur 127.0.0.1 (ex. "127.0.0.1:3900:3900").
+
+# SSH autorisé AVANT l'activation, sinon la session en cours est coupée.
+# allow plutôt que limit : Kamal ouvre plusieurs connexions en parallèle,
+# la protection contre la force brute est assurée par fail2ban.
+- name: Autoriser SSH
+  community.general.ufw:
+    rule: allow
+    port: "22"
+    proto: tcp
+
+- name: Autoriser HTTP et HTTPS
+  community.general.ufw:
+    rule: allow
+    port: "{{ item }}"
+    proto: tcp
+  loop: ["80", "443"]
+
+- name: Refuser le reste en entrée, activer ufw
+  community.general.ufw:
+    state: enabled
+    policy: deny
+    direction: incoming

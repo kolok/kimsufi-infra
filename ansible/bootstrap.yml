@@ -1,0 +1,14 @@
+---
+# Premier passage uniquement, depuis le poste, en tant qu'ubuntu :
+#   ansible-playbook bootstrap.yml -e ansible_user=ubuntu
+# Crée ops (sudo sans mot de passe) et ses clés. Ne touche pas à SSH.
+- name: Bootstrap — création de l'utilisateur ops
+  hosts: all
+  become: true
+  roles:
+    - preflight
+  tasks:
+    - name: Créer ops
+      ansible.builtin.include_role:
+        name: users
+        tasks_from: ops

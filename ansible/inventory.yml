@@ -1,0 +1,8 @@
+---
+all:
+  hosts:
+    ks:
+      ansible_host: 54.39.105.226
+      # Une valeur d'inventaire passe avant l'option -u : pour se connecter
+      # avec un autre utilisateur (bootstrap), utiliser -e ansible_user=ubuntu.
+      ansible_user: ops

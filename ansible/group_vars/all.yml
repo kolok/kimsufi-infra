@@ -1,0 +1,20 @@
+---
+# --- Clés SSH (publiques uniquement) -----------------------------------------
+# Clé perso (~/.ssh/id_ed25519_kimsufi) : ops, deploy, et backup-sync (tunnel).
+admin_ssh_keys:
+  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHBq3G1E5anjBdvNinsOvPTkmW7uOyhujvdkPCSGNsRS nicolasoudard@macbook-pro-5.home
+
+# Clé de GitHub Actions (~/.ssh/id_ed25519_kimsufi_ci) : ops (Ansible) et deploy (Kamal).
+ci_ssh_key: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFvDPLnWfagn9J57G4zxLWXSBmqkNE4wPcQuDY8TFXX7 id_ed25519_kimsufi_ci
+
+# Pas de clé de synchro dédiée : la machine maison utilise la clé perso.
+backup_sync_ssh_keys: "{{ admin_ssh_keys }}"
+
+# --- Système -------------------------------------------------------------------
+timezone: Europe/Paris
+swap_size_mb: 4096
+swap_swappiness: 10
+
+# --- Docker --------------------------------------------------------------------
+docker_log_max_size: 10m
+docker_log_max_file: "5"
