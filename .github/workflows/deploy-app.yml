@@ -61,6 +61,9 @@ jobs:
       run:
         working-directory: mydoc
     steps:
+      # En premier : le dossier mydoc/ (working-directory par défaut) doit exister.
+      - uses: actions/checkout@v5
+
       - name: Déterminer le commit
         id: sha
         env:
@@ -75,7 +78,6 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Déploiement de kolok/mydoc@$sha" >> "$GITHUB_STEP_SUMMARY"
 
-      - uses: actions/checkout@v5
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: "3.4"
