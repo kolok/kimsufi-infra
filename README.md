@@ -57,7 +57,12 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `SSH_KNOWN_HOSTS` | secret | clés d'hôte du serveur (voir [Empreinte du serveur](#empreinte-du-serveur)) | 1 |
 | `GARAGE_RPC_SECRET` | secret | `openssl rand -hex 32` | 2 |
 | `GARAGE_ADMIN_TOKEN` | secret | `openssl rand -hex 32` | 2 |
+| `MYDOC_DB_PASSWORD` | secret | `openssl rand -hex 32` (il va dans une URL de connexion) | 4 |
+| `MYDOC_BETTER_AUTH_SECRET` | secret | `openssl rand -base64 32` | 4 |
+| `MYDOC_PROCONNECT_CLIENT_ID`, `MYDOC_PROCONNECT_CLIENT_SECRET` | secrets | facultatifs : absents, le bouton ProConnect est masqué | 4 |
 | `RESTIC_PASSWORD`, `GARAGE_BACKUP_KEY_ID`, `GARAGE_BACKUP_KEY_SECRET`, `BACKUP_HEALTHCHECK_URL` | secrets | voir PLAN.md, phase 6 | 3 |
+
+Dans le dépôt **kolok/mydoc** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
 
 ---
 
@@ -170,6 +175,31 @@ Garage tourne en accessoire Kamal ([garage/config/deploy.yml](garage/config/depl
 
 Les autres actions du workflow : `logs` (200 dernières lignes), `restart`, et `reboot`, qui recrée le conteneur après un changement de config ou de version. Les données sont dans les volumes Docker `garage_meta` et `garage_data`, qui survivent à un `reboot`.
 
+### 8. mydoc
+
+- L'image `ghcr.io/kolok/mydoc:<sha>` est construite par le workflow Release du dépôt mydoc, après une CI verte sur `main`.
+- Elle est déployée par [deploy-app.yml](.github/workflows/deploy-app.yml), avec la config [mydoc/config/deploy.yml](mydoc/config/deploy.yml).
+- Conteneurs :
+  - `mydoc-web-<sha>` : Next.js, servi sur `https://mydoc.oudard.org` ;
+  - `mydoc-collab-<sha>` : Hocuspocus, servi sur `wss://mydoc.oudard.org/collab` ;
+  - `mydoc-db` : Postgres, sans port publié.
+- Volumes : `mydoc_pg` (la base) et `mydoc_uploads` (les fichiers).
+
+1. Le paquet GHCR `kolok/mydoc` doit être **public**, ou donner accès en lecture au dépôt `kimsufi-infra` (Package settings, Manage Actions access).
+2. Premier déploiement : onglet Actions, « Déploiement mydoc (Kamal) », Run workflow, avec le **sha complet** du commit mydoc et la case **`setup`** cochée.
+3. Déploiements suivants :
+   - automatiques à chaque push sur `main` de mydoc, une fois `INFRA_DISPATCH_TOKEN` créé ;
+   - ou à la main, avec le sha et sans `setup`.
+4. Revenir à une version précédente : relancer le workflow à la main avec le sha d'avant.
+
+Pour le dépannage, depuis le poste :
+
+```bash
+ssh deploy@ks docker ps --filter label=service=mydoc
+ssh deploy@ks docker logs --tail 100 $(ssh deploy@ks docker ps -q --filter label=role=web)
+ssh deploy@ks docker exec -it mydoc-db psql -U mydoc mydoc
+```
+
 ---
 
 ## Réinstallation
@@ -189,7 +219,8 @@ Une réinstallation **efface tout le disque** : conteneurs, bases, Garage et sau
 5. Rejouer le bootstrap ([étape 4](#4-bootstrap-seule-étape-jouée-depuis-le-poste)).
 6. Lancer le workflow Serveur à la main ([étape 5](#5-configuration-complète-ci)), puis vérifier ([étape 6](#6-vérifier-puis-fermer-la-session-de-secours)).
 7. Garage : workflow avec l'action `boot`, puis refaire l'initialisation ([étape 7](#7-garage-stockage-s3-des-sauvegardes)). Les clés S3 sont nouvelles, il faut donc mettre à jour `GARAGE_BACKUP_KEY_*` et la configuration rclone de la machine maison.
-8. Briques suivantes, une fois écrites : les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
+8. mydoc : workflow « Déploiement mydoc » avec `setup` coché, puis restauration de la base et du volume `mydoc_uploads` depuis la sauvegarde.
+9. Briques suivantes, une fois écrites : les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
 
 Si la version d'Ubuntu change, adapter d'abord la vérification de [roles/preflight](ansible/roles/preflight/tasks/main.yml). Sinon, le playbook refuse de tourner.
 

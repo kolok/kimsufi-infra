@@ -1,0 +1,94 @@
+# mydoc : Next.js + serveur collab (Hocuspocus) + Postgres.
+# Image construite et publiée par le dépôt kolok/mydoc (workflow Release),
+# déployée ici avec `kamal deploy --skip-push --version <sha>` (workflow deploy-app.yml).
+service: mydoc
+image: kolok/mydoc
+
+servers:
+  # Next.js. CMD de l'image : migrations drizzle puis `next start -p 3100`.
+  web:
+    hosts:
+      - 54.39.105.226
+  # Serveur de collaboration temps réel, même image, servi sous /collab.
+  collab:
+    hosts:
+      - 54.39.105.226
+    cmd: node_modules/.bin/tsx collab/server.ts
+    proxy:
+      host: mydoc.oudard.org
+      # kamal-proxy : le TLS se règle sur le service à la racine (web) et les
+      # services montés sur un autre chemin du même hôte en héritent. Kamal
+      # refuse d'ailleurs deux rôles `ssl: true` sur le même hôte.
+      ssl: false
+      app_port: 3101
+      # wss://mydoc.oudard.org/collab → conteneur collab, préfixe retiré.
+      path_prefix: /collab
+      # Uniquement du WebSocket : rien à mettre en tampon.
+      buffering:
+        requests: false
+        responses: false
+      healthcheck:
+        path: /
+        interval: 2
+
+proxy:
+  host: mydoc.oudard.org
+  ssl: true
+  app_port: 3100
+  healthcheck:
+    path: /login
+    interval: 2
+
+# Premier démarrage : migrations + démarrage de Next.js.
+deploy_timeout: 120
+
+ssh:
+  user: deploy
+
+builder:
+  arch: amd64
+
+# Lecture de ghcr.io/kolok/mydoc avec le GITHUB_TOKEN du workflow
+# (paquet public, ou accès accordé au dépôt kimsufi-infra).
+registry:
+  server: ghcr.io
+  username:
+    - KAMAL_REGISTRY_USERNAME
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+env:
+  clear:
+    NODE_ENV: production
+    BETTER_AUTH_URL: https://mydoc.oudard.org
+    COLLAB_PORT: "3101"
+    # Tant que ProConnect n'est pas configuré, seul moyen de se connecter.
+    ENABLE_PASSWORD_AUTH: "true"
+    PROCONNECT_DISCOVERY_URL: https://fca.integ01.dev-agentconnect.fr/api/v2/.well-known/openid-configuration
+  secret:
+    - DATABASE_URL
+    - BETTER_AUTH_SECRET
+    # Vides tant que ProConnect n'est pas configuré (bouton masqué).
+    - PROCONNECT_CLIENT_ID
+    - PROCONNECT_CLIENT_SECRET
+
+# Fichiers uploadés (process.cwd()/uploads). Volume nommé, sauvegardé par restic.
+volumes:
+  - mydoc_uploads:/app/uploads
+
+accessories:
+  # Conteneur : mydoc-db, joignable depuis l'appli sur le réseau kamal.
+  db:
+    image: postgres:16-alpine
+    host: 54.39.105.226
+    # Aucun port publié : la base n'est accessible que depuis le réseau Docker.
+    env:
+      clear:
+        POSTGRES_USER: mydoc
+        POSTGRES_DB: mydoc
+      secret:
+        - POSTGRES_PASSWORD
+    volumes:
+      - mydoc_pg:/var/lib/postgresql/data
+    options:
+      restart: unless-stopped

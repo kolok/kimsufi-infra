@@ -244,12 +244,28 @@ Code : [garage/config/deploy.yml](garage/config/deploy.yml), [garage/config/gara
 
 ## Phase 4 : brique 4, mydoc
 
-1. Dans le dépôt mydoc : ajouter le Dockerfile et le workflow de release, et `workflow_call:` dans `ci.yml`. Prévoir `secrets: inherit` si les tests utilisent des secrets ; les tests tourneront deux fois si `ci.yml` se déclenche déjà sur `main`.
-2. Ajouter les secrets `MYDOC_*` dans `kimsufi-infra`. Pour ProConnect, une valeur bidon tant que les vraies ne sont pas disponibles.
-3. **Pousser sur `main` sans le token de déclenchement** : l'image est publiée, mais aucun déploiement ne part.
-4. Premier déploiement à la main, avec le sha et `setup = true`. Kamal installe son proxy, démarre Postgres et lance l'appli.
-5. **Ajouter ensuite seulement `INFRA_DISPATCH_TOKEN`** dans le dépôt mydoc. À partir de là, chaque push déploie automatiquement.
-6. Tester le site, puis l'édition à deux navigateurs pour la collaboration en temps réel (route `/collab`).
+Architecture retenue (testée en local : build de l'image, migrations, `/login` en 200, collab qui répond) :
+
+- **Dépôt mydoc** : `Dockerfile` (une image pour les deux processus), `.dockerignore`, et `.github/workflows/release.yml`.
+  - Ce workflow se déclenche **quand la CI a réussi sur `main`** (`workflow_run`). Il n'y a donc pas besoin de toucher à `ci.yml`, et les tests ne tournent qu'une fois.
+  - Il publie `ghcr.io/kolok/mydoc:<sha>` (et `latest`) avec le label `service=mydoc` exigé par Kamal.
+  - `NEXT_PUBLIC_COLLAB_URL=wss://mydoc.oudard.org/collab` est figé au build.
+- **kimsufi-infra** : [mydoc/config/deploy.yml](mydoc/config/deploy.yml) et [.github/workflows/deploy-app.yml](.github/workflows/deploy-app.yml).
+  - Rôle `web` : à son démarrage, l'image lance les migrations drizzle, puis `next start` sur le port 3100. Le domaine `mydoc.oudard.org` est en HTTPS, avec un healthcheck sur `/login`.
+  - Rôle `collab` : `tsx collab/server.ts` sur le port 3101, routé sous `/collab` (préfixe retiré). Il hérite du HTTPS de `web` : kamal-proxy règle le TLS sur le service racine, et Kamal refuse deux rôles `ssl: true` sur le même domaine.
+  - Accessoire `db` (`mydoc-db`) en `postgres:16-alpine`, sans port publié. Ses données sont dans le volume `mydoc_pg`.
+  - Les uploads sont dans le volume `mydoc_uploads`, sauvegardé par restic (rôle `backup`).
+  - **Pas de `GHCR_READ_TOKEN`** : Kamal lit l'image avec le `GITHUB_TOKEN` du workflow (`packages: read`). Il faut seulement que le paquet GHCR soit public, ou qu'il donne accès au dépôt `kimsufi-infra`.
+- ProConnect : secrets laissés vides, ce qui masque le bouton. La connexion par mot de passe reste active (`ENABLE_PASSWORD_AUTH=true`). **Attention : n'importe qui peut alors créer un compte.** Désactiver l'inscription dès que ProConnect est en place.
+
+Étapes :
+
+1. Dans le dépôt mydoc, commiter `Dockerfile`, `.dockerignore` et `.github/workflows/release.yml`, puis pousser sur `main`. La CI passe, puis Release publie l'image. **`INFRA_DISPATCH_TOKEN` n'existe pas encore**, donc aucun déploiement ne part.
+2. Paquet `ghcr.io/kolok/mydoc` (GitHub, Packages, Package settings) : le passer en **public**, puisque le dépôt l'est déjà. À défaut, dans « Manage Actions access », ajouter `kimsufi-infra` en lecture.
+3. Ajouter les secrets `MYDOC_DB_PASSWORD` (`openssl rand -hex 32`) et `MYDOC_BETTER_AUTH_SECRET` (`openssl rand -base64 32`) dans l'environnement `production` de `kimsufi-infra`. `MYDOC_PROCONNECT_CLIENT_ID` et `MYDOC_PROCONNECT_CLIENT_SECRET` sont facultatifs.
+4. Premier déploiement à la main : workflow « Déploiement mydoc », avec le sha complet du commit et `setup` coché. Kamal démarre son proxy, Postgres et l'appli.
+5. **Ensuite seulement**, créer `INFRA_DISPATCH_TOKEN` dans le dépôt mydoc. C'est un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*, et un rappel pour son expiration. À partir de là, chaque push sur `main` qui passe la CI est déployé.
+6. Tester le site, puis l'édition à deux navigateurs pour la collaboration en temps réel (`wss://mydoc.oudard.org/collab`).
 
 ## Phase 5 : brique 5, techilearned (jusqu'à la répétition)
 
