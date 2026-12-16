@@ -55,6 +55,8 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `SERVER_IP` | variable | `54.39.105.226` | 1 |
 | `DEPLOY_SSH_KEY` | secret | contenu complet de `~/.ssh/id_ed25519_kimsufi_ci`, lignes `BEGIN` et `END` comprises | 1 |
 | `SSH_KNOWN_HOSTS` | secret | clés d'hôte du serveur (voir [Empreinte du serveur](#empreinte-du-serveur)) | 1 |
+| `GARAGE_RPC_SECRET` | secret | `openssl rand -hex 32` | 2 |
+| `GARAGE_ADMIN_TOKEN` | secret | `openssl rand -hex 32` | 2 |
 | `RESTIC_PASSWORD`, `GARAGE_BACKUP_KEY_ID`, `GARAGE_BACKUP_KEY_SECRET`, `BACKUP_HEALTHCHECK_URL` | secrets | voir PLAN.md, phase 6 | 3 |
 
 ---
@@ -140,6 +142,34 @@ ssh ops@ks true && ssh deploy@ks docker ps && echo ACCES_OK
 
 Si tout répond, fermer le terminal A. Relancer ensuite le workflow à la main : le récapitulatif doit afficher `changed=0` (idempotence).
 
+### 7. Garage (stockage S3 des sauvegardes)
+
+Garage tourne en accessoire Kamal ([garage/config/deploy.yml](garage/config/deploy.yml)), dans le conteneur `garage-s3`. Son API S3 n'écoute que sur `127.0.0.1:3900`.
+
+1. Créer les secrets `GARAGE_RPC_SECRET` et `GARAGE_ADMIN_TOKEN` dans l'environnement `production`.
+2. Onglet Actions, workflow « Garage (Kamal) », Run workflow, action **`boot`**. Relancer ensuite avec **`details`** : le conteneur doit être `Up`.
+3. Initialisation, **une seule fois**, depuis le poste :
+
+   ```bash
+   ssh deploy@ks
+   alias garage='docker exec garage-s3 /garage'
+
+   garage status                                   # noter l'ID du nœud (1re colonne)
+   garage layout assign -z dc1 -c 200G <ID_DU_NOEUD>
+   garage layout apply --version 1
+
+   garage bucket create backups
+   garage key create backup-writer                 # noter Key ID et Secret key
+   garage key create home-sync                     # noter Key ID et Secret key
+   garage bucket allow --read --write backups --key backup-writer
+   garage bucket allow --read backups --key home-sync
+   garage bucket info backups                      # vérifier les deux clés et leurs droits
+   ```
+
+   Ranger les deux paires de clés dans le gestionnaire de mots de passe. `backup-writer` ira dans les secrets `GARAGE_BACKUP_KEY_ID` et `GARAGE_BACKUP_KEY_SECRET` en phase 6, et `home-sync` servira à rclone sur la machine maison.
+
+Les autres actions du workflow : `logs` (200 dernières lignes), `restart`, et `reboot`, qui recrée le conteneur après un changement de config ou de version. Les données sont dans les volumes Docker `garage_meta` et `garage_data`, qui survivent à un `reboot`.
+
 ---
 
 ## Réinstallation
@@ -158,7 +188,8 @@ Une réinstallation **efface tout le disque** : conteneurs, bases, Garage et sau
 4. Mettre à jour le secret `SSH_KNOWN_HOSTS` ([étape 3](#3-empreinte-du-serveur)). Sans cette mise à jour, la CI refuse de se connecter, et c'est voulu.
 5. Rejouer le bootstrap ([étape 4](#4-bootstrap-seule-étape-jouée-depuis-le-poste)).
 6. Lancer le workflow Serveur à la main ([étape 5](#5-configuration-complète-ci)), puis vérifier ([étape 6](#6-vérifier-puis-fermer-la-session-de-secours)).
-7. Briques suivantes, une fois écrites : relancer Garage, puis les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
+7. Garage : workflow avec l'action `boot`, puis refaire l'initialisation ([étape 7](#7-garage-stockage-s3-des-sauvegardes)). Les clés S3 sont nouvelles, il faut donc mettre à jour `GARAGE_BACKUP_KEY_*` et la configuration rclone de la machine maison.
+8. Briques suivantes, une fois écrites : les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
 
 Si la version d'Ubuntu change, adapter d'abord la vérification de [roles/preflight](ansible/roles/preflight/tasks/main.yml). Sinon, le playbook refuse de tourner.
 

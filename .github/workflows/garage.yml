@@ -1,0 +1,92 @@
+name: Garage (Kamal)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "garage/**"
+      - ".github/workflows/garage.yml"
+  pull_request:
+    paths:
+      - "garage/**"
+      - ".github/workflows/garage.yml"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action sur l'accessoire Garage (boot = première fois, reboot = après changement de config ou de version)"
+        type: choice
+        options: [details, logs, boot, reboot, restart]
+        default: details
+
+permissions:
+  contents: read
+
+env:
+  KAMAL_VERSION: "2.12.0"
+
+jobs:
+  # À chaque push ou pull request : vérifie seulement la config, sans toucher au serveur.
+  validate:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: garage
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+      - name: kamal config
+        env:
+          GARAGE_RPC_SECRET: dummy
+          GARAGE_ADMIN_TOKEN: dummy
+        run: kamal config > /dev/null && echo "Configuration valide"
+
+  # Uniquement à la main : agit sur le serveur.
+  run:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: kimsufi
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: garage
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+
+      - name: Charger la clé SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$SSH_KNOWN_HOSTS" || { echo "::error::Secret SSH_KNOWN_HOSTS manquant"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+      - name: kamal accessory ${{ inputs.action }} s3
+        env:
+          ACTION: ${{ inputs.action }}
+          GARAGE_RPC_SECRET: ${{ secrets.GARAGE_RPC_SECRET }}
+          GARAGE_ADMIN_TOKEN: ${{ secrets.GARAGE_ADMIN_TOKEN }}
+        run: |
+          if [ "$ACTION" = boot ] || [ "$ACTION" = reboot ]; then
+            test -n "$GARAGE_RPC_SECRET" || { echo "::error::Secret GARAGE_RPC_SECRET manquant"; exit 1; }
+            test -n "$GARAGE_ADMIN_TOKEN" || { echo "::error::Secret GARAGE_ADMIN_TOKEN manquant"; exit 1; }
+          fi
+          if [ "$ACTION" = logs ]; then
+            kamal accessory logs s3 --lines 200
+          else
+            kamal accessory "$ACTION" s3
+          fi

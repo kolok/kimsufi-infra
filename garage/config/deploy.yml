@@ -1,0 +1,44 @@
+# Garage : stockage S3 local des sauvegardes, en accessoire Kamal.
+# Il n'y a pas d'appli à déployer : seules les commandes `kamal accessory ...`
+# sont utilisées (workflow garage.yml). service/image/servers/builder ne sont
+# là que parce que Kamal les exige.
+service: garage
+image: dxflrs/garage
+
+servers:
+  - 54.39.105.226
+
+ssh:
+  user: deploy
+
+builder:
+  arch: amd64
+
+# Garage est une image publique de Docker Hub : aucun login n'est nécessaire.
+# Kamal fait un `docker login` vers ce registre avant chaque boot d'accessoire,
+# sauf si le serveur est localhost. On en déclare donc un fictif, jamais utilisé
+# (pas d'appli à pousser), pour ne dépendre d'aucun token qui expire.
+registry:
+  server: localhost:5555
+
+accessories:
+  # Conteneur : garage-s3
+  s3:
+    # Avant de changer de version : lire les notes de version (migrations).
+    image: dxflrs/garage:v2.6.0
+    host: 54.39.105.226
+    # API S3 publiée UNIQUEMENT sur 127.0.0.1 (Docker contourne ufw).
+    # RPC (3901) et admin (3903) ne sont pas publiés : la CLI passe par docker exec.
+    port: "127.0.0.1:3900:3900"
+    files:
+      - config/garage.toml:/etc/garage.toml:ro
+    # Volumes Docker nommés : ils survivent à `kamal accessory remove`.
+    volumes:
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+    env:
+      secret:
+        - GARAGE_RPC_SECRET
+        - GARAGE_ADMIN_TOKEN
+    options:
+      restart: unless-stopped

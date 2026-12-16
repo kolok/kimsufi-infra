@@ -228,10 +228,19 @@ Quand tout est validé, poser un tag git (`brique-1-ok`) et ne plus passer par l
 
 ## Phase 3 : brique 2, Garage
 
-1. Ajouter les secrets `GARAGE_RPC_SECRET` (`openssl rand -hex 32`), `GARAGE_ADMIN_TOKEN` et `GHCR_READ_TOKEN` (avec un rappel pour son expiration).
-2. Lancer le workflow Garage avec l'action `boot`. L'API S3 ne doit être publiée que sur `127.0.0.1:3900`.
-3. Initialiser Garage une fois depuis ton poste : layout, bucket `backups`, clé `backup-writer` en lecture et écriture, clé `home-sync` en lecture seule. Les clés s'affichent dans ton terminal, pas dans les logs de la CI.
-4. Avant de fixer la version de Garage dans le code, vérifier le dernier tag stable et la syntaxe des commandes qui va avec.
+Code : [garage/config/deploy.yml](garage/config/deploy.yml), [garage/config/garage.toml](garage/config/garage.toml) et [.github/workflows/garage.yml](.github/workflows/garage.yml). Version retenue : Garage **v2.6.0** et Kamal **2.12.0**, vérifiées le 16/12/2026.
+
+- Accessoire Kamal `s3`, qui donne le conteneur `garage-s3`. Les données sont dans les volumes Docker nommés `garage_meta` et `garage_data`. L'API S3 n'est publiée que sur `127.0.0.1:3900`.
+- Aucun secret dans `garage.toml` : Garage lit `GARAGE_RPC_SECRET` et `GARAGE_ADMIN_TOKEN` dans son environnement.
+- **Pas de `GHCR_READ_TOKEN` pour Garage** : l'image est publique, et le registre déclaré est un `localhost` fictif, pour que Kamal ne tente aucun `docker login`. Le token GHCR ne servira qu'en phase 4, pour mydoc.
+- Le workflow vérifie la config (`kamal config`) à chaque push. Il n'agit sur le serveur qu'à la main, avec les actions `details`, `logs`, `boot`, `reboot` et `restart`.
+
+Étapes :
+
+1. Ajouter les secrets `GARAGE_RPC_SECRET` et `GARAGE_ADMIN_TOKEN`, tous deux générés avec `openssl rand -hex 32`.
+2. Lancer le workflow Garage avec l'action `boot`, puis `details` pour vérifier que le conteneur tourne.
+3. Initialiser Garage une fois, depuis une session `ssh deploy@ks` : layout, bucket `backups`, clé `backup-writer` en lecture et écriture, clé `home-sync` en lecture seule (commandes dans le README). Les clés s'affichent dans ton terminal, pas dans les logs de la CI. Les ranger tout de suite dans le gestionnaire de mots de passe. `backup-writer` n'ira dans les secrets GitHub qu'en phase 6.
+4. Pour changer de version : lire les notes de version de Garage, modifier le tag dans `deploy.yml`, pousser, puis lancer l'action `reboot`.
 
 ## Phase 4 : brique 4, mydoc
 
