@@ -1,0 +1,170 @@
+# kimsufi-infra
+
+Infrastructure du serveur Kimsufi `ks.oudard.org` : système, Docker, utilisateurs, SSH et pare-feu, décrits avec Ansible et appliqués par GitHub Actions. Le plan complet, avec les briques suivantes (Garage, sauvegardes, mydoc, techilearned), est dans [PLAN.md](PLAN.md).
+
+Ce document décrit comment **installer** le serveur et comment le **réinstaller**. Aucun secret n'est versionné : ils sont tous dans l'environnement GitHub `production`.
+
+## Le serveur
+
+| Élément | Valeur |
+| --- | --- |
+| IP | `54.39.105.226` |
+| Nom d'hôte | `ks.oudard.org` |
+| Système | Ubuntu 26.04 LTS, amd64 |
+| Disques | 2 NVMe en RAID 1 logiciel : `/boot` 1 Gio, `/` sur le reste, swap OVH 2 × 512 Mio |
+
+## Utilisateurs et clés SSH
+
+| Utilisateur | Rôle | Clés autorisées |
+| --- | --- | --- |
+| `ubuntu` | créé par OVH, utilisé **uniquement** par le bootstrap, puis interdit par SSH | perso |
+| `ops` | administration, sudo sans mot de passe, utilisé par Ansible | perso, CI |
+| `deploy` | groupe `docker`, sans sudo, utilisé par Kamal | perso, CI |
+| `backup-sync` | pas de shell : seulement un tunnel vers Garage (`127.0.0.1:3900`) | perso |
+
+| Clé | Fichier sur le poste | Usage |
+| --- | --- | --- |
+| perso | `~/.ssh/id_ed25519_kimsufi` (avec phrase de passe) | installation OVH, accès admin, synchro des sauvegardes |
+| CI | `~/.ssh/id_ed25519_kimsufi_ci` (sans phrase de passe) | GitHub Actions |
+
+Les clés **publiques** sont dans [ansible/group_vars/all.yml](ansible/group_vars/all.yml). Les clés privées ne quittent jamais le poste, sauf la clé CI, qui est copiée dans le secret `DEPLOY_SSH_KEY`.
+
+## Ce qu'il faut sur le poste
+
+```bash
+brew install ansible ansible-lint
+```
+
+Dans `~/.ssh/config` :
+
+```ssh-config
+Host ks
+  HostName 54.39.105.226
+  IdentityFile ~/.ssh/id_ed25519_kimsufi
+  IdentitiesOnly yes
+  AddKeysToAgent yes
+  UseKeychain yes
+```
+
+## Environnement GitHub `production`
+
+Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique en cours a besoin : un rôle dont les secrets sont absents ne s'active pas.
+
+| Nom | Type | Contenu | Brique |
+| --- | --- | --- | --- |
+| `SERVER_IP` | variable | `54.39.105.226` | 1 |
+| `DEPLOY_SSH_KEY` | secret | contenu complet de `~/.ssh/id_ed25519_kimsufi_ci`, lignes `BEGIN` et `END` comprises | 1 |
+| `SSH_KNOWN_HOSTS` | secret | clés d'hôte du serveur (voir [Empreinte du serveur](#empreinte-du-serveur)) | 1 |
+| `RESTIC_PASSWORD`, `GARAGE_BACKUP_KEY_ID`, `GARAGE_BACKUP_KEY_SECRET`, `BACKUP_HEALTHCHECK_URL` | secrets | voir PLAN.md, phase 6 | 3 |
+
+---
+
+## Installation
+
+### 1. Installer le système (manager OVH)
+
+| Champ | Valeur |
+| --- | --- |
+| Système | Ubuntu 26.04 LTS |
+| Nom d'hôte | `ks.oudard.org` |
+| Clé SSH | contenu de `~/.ssh/id_ed25519_kimsufi.pub` |
+| Cloud-init Config Drive Metadata | vide |
+| Script de post-installation | vide |
+| Partitionnement | RAID 1, `/boot` 1 Gio, `/` sur tout le reste |
+
+Tout le reste de la configuration est fait par Ansible, ce qui permet de réinstaller et d'obtenir le même résultat.
+
+### 2. Vérifier l'accès
+
+```bash
+ssh ubuntu@ks
+```
+
+### 3. Empreinte du serveur
+
+```bash
+ssh-keyscan 54.39.105.226 2>/dev/null | sort > ~/kimsufi_known_hosts
+ssh-keygen -lf ~/kimsufi_known_hosts | grep ED25519
+```
+
+Comparer avec l'empreinte affichée **sur le serveur**, dans la session `ubuntu` :
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+Si les deux empreintes `SHA256:…` sont identiques, enregistrer le secret, puis supprimer le fichier :
+
+```bash
+gh secret set SSH_KNOWN_HOSTS --env production --repo kolok/kimsufi-infra < ~/kimsufi_known_hosts
+rm ~/kimsufi_known_hosts
+```
+
+### 4. Bootstrap (seule étape jouée depuis le poste)
+
+Ouvrir deux terminaux.
+
+**Terminal A**, session de secours, à garder ouverte jusqu'à l'étape 6 :
+
+```bash
+ssh ubuntu@ks
+```
+
+**Terminal B** :
+
+```bash
+ssh-add --apple-use-keychain ~/.ssh/id_ed25519_kimsufi   # Ansible ne sait pas demander la phrase de passe
+cd ansible
+ansible-playbook bootstrap.yml -e ansible_user=ubuntu --diff
+ssh ops@ks 'sudo -n true && echo SUDO_OK'
+```
+
+Le bootstrap crée seulement `ops` (sudo et clés). Il ne touche pas à SSH : en cas d'erreur, l'accès `ubuntu` reste disponible.
+
+### 5. Configuration complète (CI)
+
+Le workflow [server.yml](.github/workflows/server.yml) lance le lint, puis `site.yml --diff` en tant qu'`ops`. Il se déclenche :
+
+- à chaque push sur `main` qui modifie `ansible/**` ;
+- à la main, dans l'onglet Actions, avec « Run workflow ». On peut alors indiquer des tags (par exemple `base,docker`, ou `upgrade` pour une mise à niveau complète du système) et activer le mode simulation (`--check`).
+
+`site.yml` installe les paquets, le swap, fail2ban, Docker et les utilisateurs `deploy` et `backup-sync`. Il durcit aussi SSH (plus de mot de passe ni de root, et seuls `ops`, `deploy` et `backup-sync` sont autorisés), puis active le pare-feu (22, 80 et 443).
+
+### 6. Vérifier, puis fermer la session de secours
+
+Une fois le workflow vert, depuis le terminal B :
+
+```bash
+ssh ops@ks true && ssh deploy@ks docker ps && echo ACCES_OK
+```
+
+Si tout répond, fermer le terminal A. Relancer ensuite le workflow à la main : le récapitulatif doit afficher `changed=0` (idempotence).
+
+---
+
+## Réinstallation
+
+Une réinstallation **efface tout le disque** : conteneurs, bases, Garage et sauvegardes locales. Avant de réinstaller un serveur en service, vérifier que la copie des sauvegardes sur la machine maison est à jour (voir PLAN.md, phase 6).
+
+1. Réinstaller depuis le manager OVH avec les mêmes paramètres ([étape 1](#1-installer-le-système-manager-ovh)).
+2. Oublier l'ancienne empreinte sur le poste, qui a changé avec la réinstallation :
+
+   ```bash
+   ssh-keygen -R 54.39.105.226
+   ssh-keygen -R ks.oudard.org
+   ```
+
+3. Se connecter (`ssh ubuntu@ks`), en acceptant la nouvelle empreinte après l'avoir comparée à celle affichée sur le serveur.
+4. Mettre à jour le secret `SSH_KNOWN_HOSTS` ([étape 3](#3-empreinte-du-serveur)). Sans cette mise à jour, la CI refuse de se connecter, et c'est voulu.
+5. Rejouer le bootstrap ([étape 4](#4-bootstrap-seule-étape-jouée-depuis-le-poste)).
+6. Lancer le workflow Serveur à la main ([étape 5](#5-configuration-complète-ci)), puis vérifier ([étape 6](#6-vérifier-puis-fermer-la-session-de-secours)).
+7. Briques suivantes, une fois écrites : relancer Garage, puis les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
+
+Si la version d'Ubuntu change, adapter d'abord la vérification de [roles/preflight](ansible/roles/preflight/tasks/main.yml). Sinon, le playbook refuse de tourner.
+
+## Dépannage
+
+- **Banni par fail2ban** après des essais ratés : attendre 10 minutes, ou débannir depuis une autre IP avec `sudo fail2ban-client set sshd unbanip <IP>`.
+- **Plus d'accès SSH du tout** : console KVM ou mode rescue dans le manager OVH. Tant que le serveur ne contient rien d'important, une réinstallation est plus rapide.
+- **Le workflow attend sans démarrer** : tous les workflows du serveur partagent le verrou `concurrency: kimsufi`, et GitHub ne garde qu'un run en attente. Vérifier l'onglet Actions après plusieurs déclenchements rapprochés.
+- **Avant une modification risquée**, simuler : workflow à la main avec la case « simulation », ou en local `ansible-playbook site.yml --check --diff`.
