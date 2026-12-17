@@ -10,8 +10,12 @@ servers:
       - 54.39.105.226
 
 proxy:
-  # Répétition sur techi-test ; ajouter techilearned.com et www le jour J (phase 7).
+  # Certificats Let's Encrypt émis à la première requête HTTPS : on peut déclarer
+  # un domaine avant que son DNS pointe ici. www est redirigé vers l'apex par
+  # WordPress (home = https://techilearned.com). Retirer techi-test après la bascule.
   hosts:
+    - techilearned.com
+    - www.techilearned.com
     - techi-test.oudard.org
   ssl: true
   app_port: 80
