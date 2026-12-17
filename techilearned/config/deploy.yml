@@ -44,9 +44,9 @@ env:
     # Cœur figé par l'image : pas de mise à jour automatique du cœur (elle serait
     # perdue au prochain déploiement). Les plugins, dans le volume, se mettent à jour.
     # Pas d'éditeur de fichiers dans l'admin.
-    WORDPRESS_CONFIG_EXTRA: |
-      define('WP_AUTO_UPDATE_CORE', false);
-      define('DISALLOW_FILE_EDIT', true);
+    # Sur une seule ligne exprès : Kamal écrit l'env dans un fichier docker et y
+    # remplace les retours à la ligne par un « \n » littéral, que PHP évaluerait.
+    WORDPRESS_CONFIG_EXTRA: "define('WP_AUTO_UPDATE_CORE', false); define('DISALLOW_FILE_EDIT', true);"
   secret:
     - WORDPRESS_DB_PASSWORD
     - WORDPRESS_TABLE_PREFIX

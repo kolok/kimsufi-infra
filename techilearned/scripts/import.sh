@@ -82,7 +82,7 @@ remote "docker run --rm -i -v $CONTENT_VOLUME:/dst alpine:3 sh -c 'find /dst -mi
 
 step "4/5 Vérification"
 wp core is-installed \
-  || die "WordPress ne trouve pas ses tables : vérifier que TECHI_TABLE_PREFIX correspond au préfixe du dump"
+  || die "WordPress ne démarre pas ou ne trouve pas ses tables : lire l'erreur ci-dessus (préfixe TECHI_TABLE_PREFIX, wp-config, extension en erreur)"
 
 if [ -n "$FROM" ]; then
   step "5/5 Remplacement d'URL ($FROM → $TO)"
