@@ -47,7 +47,8 @@ mariadb_root() { remote "docker exec -i $DB_CONTAINER sh -c 'exec mariadb -uroot
 
 # Structure de l'archive : contenu direct, wp-content/... ou ./wp-content/...
 # (|| true : head ferme le pipe, tar reçoit SIGPIPE, et pipefail ferait tout échouer)
-first=$(tar -tzf "$CONTENT" | grep -v '^\./$' | head -1 || true)
+# Les entrées ._* et __MACOSX (métadonnées macOS) sont ignorées.
+first=$(tar -tzf "$CONTENT" | grep -Ev '^\./$|(^|/)\._|__MACOSX' | head -1 || true)
 case "$first" in
   wp-content/*) strip=1 ;;
   ./wp-content/*) strip=2 ;;
@@ -78,7 +79,9 @@ esac | sed -e 's/utf8mb4_0900_ai_ci/utf8mb4_unicode_520_ci/g' \
   | mariadb_root "$DB_NAME"
 
 step "3/5 Import de wp-content (propriétaire www-data, uid 33)"
-remote "docker run --rm -i -v $CONTENT_VOLUME:/dst alpine:3 sh -c 'find /dst -mindepth 1 -delete && tar -xzf - -C /dst --strip-components=$strip && chown -R 33:33 /dst'" < "$CONTENT"
+# Une archive faite sur macOS contient des fichiers AppleDouble (._fichier.php) :
+# WordPress exécuterait ceux de mu-plugins. On les supprime après extraction.
+remote "docker run --rm -i -v $CONTENT_VOLUME:/dst alpine:3 sh -c 'find /dst -mindepth 1 -delete && tar -xzf - -C /dst --strip-components=$strip && find /dst \\( -name \"._*\" -o -name .DS_Store -o -name __MACOSX \\) -prune -exec rm -rf {} + && chown -R 33:33 /dst'" < "$CONTENT"
 
 step "4/5 Vérification"
 wp core is-installed \
