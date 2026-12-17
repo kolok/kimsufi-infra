@@ -25,8 +25,9 @@ backup_postgres_containers:
 backup_mariadb_containers:
   - name: techilearned-db
 
-# Volumes Docker à archiver. wp-content sera ajouté en phase 5.
+# Volumes Docker à archiver (fichiers uploadés, thèmes, plugins, médias).
 backup_docker_volumes:
   - mydoc_uploads
+  - techilearned_wp_content
 
 backup_retention: --keep-daily 7 --keep-weekly 4 --keep-monthly 6

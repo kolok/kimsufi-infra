@@ -1,0 +1,99 @@
+name: techilearned (Kamal)
+
+on:
+  workflow_dispatch:
+    inputs:
+      setup:
+        description: "Premier déploiement (kamal setup : MariaDB + WordPress)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "techilearned/**"
+      - ".github/workflows/techilearned.yml"
+  pull_request:
+    paths:
+      - "techilearned/**"
+      - ".github/workflows/techilearned.yml"
+
+permissions:
+  contents: read
+  packages: write # Kamal pousse ghcr.io/kolok/techilearned avec le GITHUB_TOKEN
+
+env:
+  KAMAL_VERSION: "2.12.0"
+
+jobs:
+  # À chaque push ou pull request : vérifie la config et le script d'import.
+  validate:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: techilearned
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+      - name: kamal config
+        env:
+          TECHI_DB_PASSWORD: dummy
+          TECHI_DB_ROOT_PASSWORD: dummy
+          TECHI_TABLE_PREFIX: wp_
+          TECHI_WP_SALT_SEED: dummy
+        run: kamal config --version=validate > /dev/null && echo "Configuration valide"
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+
+  # Uniquement à la main : construit l'image (sha du commit) et déploie.
+  # Les mises à jour de WordPress (tag de l'image) restent un geste manuel.
+  deploy:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: kimsufi
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: techilearned
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+
+      - name: Charger la clé SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$SSH_KNOWN_HOSTS" || { echo "::error::Secret SSH_KNOWN_HOSTS manquant"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+      - name: kamal ${{ inputs.setup && 'setup' || 'deploy' }}
+        env:
+          SETUP: ${{ inputs.setup }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TECHI_DB_PASSWORD: ${{ secrets.TECHI_DB_PASSWORD }}
+          TECHI_DB_ROOT_PASSWORD: ${{ secrets.TECHI_DB_ROOT_PASSWORD }}
+          TECHI_TABLE_PREFIX: ${{ secrets.TECHI_TABLE_PREFIX }}
+          TECHI_WP_SALT_SEED: ${{ secrets.TECHI_WP_SALT_SEED }}
+        run: |
+          for s in TECHI_DB_PASSWORD TECHI_DB_ROOT_PASSWORD TECHI_TABLE_PREFIX TECHI_WP_SALT_SEED; do
+            test -n "${!s}" || { echo "::error::Secret $s manquant"; exit 1; }
+          done
+          if [ "$SETUP" = "true" ]; then
+            kamal setup
+          else
+            kamal deploy
+          fi

@@ -60,6 +60,9 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `MYDOC_DB_PASSWORD` | secret | `openssl rand -hex 32` (il va dans une URL de connexion) | 4 |
 | `MYDOC_BETTER_AUTH_SECRET` | secret | `openssl rand -base64 32` | 4 |
 | `MYDOC_PROCONNECT_CLIENT_ID`, `MYDOC_PROCONNECT_CLIENT_SECRET` | secrets | facultatifs : absents, le bouton ProConnect est masqué | 4 |
+| `TECHI_DB_PASSWORD`, `TECHI_DB_ROOT_PASSWORD` | secrets | `openssl rand -hex 32` chacun | 5 |
+| `TECHI_WP_SALT_SEED` | secret | `openssl rand -hex 32`. Les 8 clés et salts de WordPress en sont dérivés. Le changer déconnecte tout le monde. | 5 |
+| `TECHI_TABLE_PREFIX` | secret | préfixe des tables du site d'origine (`$table_prefix`, souvent `wp_`) | 5 |
 | `RESTIC_PASSWORD`, `GARAGE_BACKUP_KEY_ID`, `GARAGE_BACKUP_KEY_SECRET`, `BACKUP_HEALTHCHECK_URL` | secrets | voir PLAN.md, phase 6 | 3 |
 
 Dans le dépôt **kolok/mydoc** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
@@ -200,6 +203,34 @@ ssh deploy@ks docker logs --tail 100 $(ssh deploy@ks docker ps -q --filter label
 ssh deploy@ks docker exec -it mydoc-db psql -U mydoc mydoc
 ```
 
+### 9. techilearned (WordPress)
+
+- Image construite par Kamal depuis [techilearned/Dockerfile](techilearned/Dockerfile) : WordPress 7.2, PHP 8.3, Apache, avec WP-CLI.
+- Déployée par le workflow [techilearned.yml](.github/workflows/techilearned.yml), **uniquement à la main**.
+- Conteneurs :
+  - `techilearned-web-<sha>` : WordPress ;
+  - `techilearned-db` : MariaDB 11.8, sans port publié.
+- Volumes : `techilearned_db` (la base) et `techilearned_wp_content` (thèmes, plugins, médias).
+
+1. Premier déploiement : onglet Actions, « techilearned (Kamal) », Run workflow, avec **`setup`** coché. Le site affiche l'écran d'installation de WordPress : **ne pas l'utiliser**, importer le site à la place.
+2. Import, depuis le poste. Le script **écrase** la base et `wp-content`, et demande confirmation :
+
+   ```bash
+   # Répétition sur techi-test (remplace les URL)
+   techilearned/scripts/import.sh dump.sql.gz wp-content.tar.gz https://techilearned.com https://techi-test.oudard.org
+   # Jour J (même domaine)
+   techilearned/scripts/import.sh dump.sql.gz wp-content.tar.gz
+   ```
+
+3. Mettre à jour WordPress : changer le tag dans le `Dockerfile`, pousser, puis lancer le workflow sans `setup`. Les plugins, eux, se mettent à jour depuis l'admin, car ils sont dans le volume.
+
+WP-CLI sur le serveur :
+
+```bash
+ssh deploy@ks
+docker exec -u www-data $(docker ps -q --filter label=service=techilearned --filter label=role=web) wp plugin list
+```
+
 ---
 
 ## Réinstallation
@@ -220,7 +251,8 @@ Une réinstallation **efface tout le disque** : conteneurs, bases, Garage et sau
 6. Lancer le workflow Serveur à la main ([étape 5](#5-configuration-complète-ci)), puis vérifier ([étape 6](#6-vérifier-puis-fermer-la-session-de-secours)).
 7. Garage : workflow avec l'action `boot`, puis refaire l'initialisation ([étape 7](#7-garage-stockage-s3-des-sauvegardes)). Les clés S3 sont nouvelles, il faut donc mettre à jour `GARAGE_BACKUP_KEY_*` et la configuration rclone de la machine maison.
 8. mydoc : workflow « Déploiement mydoc » avec `setup` coché, puis restauration de la base et du volume `mydoc_uploads` depuis la sauvegarde.
-9. Briques suivantes, une fois écrites : les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
+9. techilearned : workflow avec `setup` coché, puis `import.sh` avec le dump et le `wp-content` tirés de la sauvegarde.
+10. Briques suivantes, une fois écrites : les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
 
 Si la version d'Ubuntu change, adapter d'abord la vérification de [roles/preflight](ansible/roles/preflight/tasks/main.yml). Sinon, le playbook refuse de tourner.
 

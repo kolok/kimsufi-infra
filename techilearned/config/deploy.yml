@@ -1,0 +1,82 @@
+# techilearned.com : WordPress + MariaDB.
+# L'image est construite par Kamal depuis techilearned/Dockerfile, poussée sur
+# ghcr.io/kolok/techilearned et déployée (workflow techilearned.yml).
+service: techilearned
+image: kolok/techilearned
+
+servers:
+  web:
+    hosts:
+      - 54.39.105.226
+
+proxy:
+  # Répétition sur techi-test ; ajouter techilearned.com et www le jour J (phase 7).
+  hosts:
+    - techi-test.oudard.org
+  ssl: true
+  app_port: 80
+  # Fichier statique : répond même sans base, pour que le premier déploiement
+  # passe avant l'import.
+  healthcheck:
+    path: /wp-includes/images/blank.gif
+    interval: 2
+
+ssh:
+  user: deploy
+
+builder:
+  arch: amd64
+  # Construit depuis le dossier courant (techilearned/), pas depuis un clone git.
+  context: .
+
+registry:
+  server: ghcr.io
+  username:
+    - KAMAL_REGISTRY_USERNAME
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+env:
+  clear:
+    WORDPRESS_DB_HOST: techilearned-db
+    WORDPRESS_DB_NAME: techilearned
+    WORDPRESS_DB_USER: techilearned
+    # Cœur figé par l'image : pas de mise à jour automatique du cœur (elle serait
+    # perdue au prochain déploiement). Les plugins, dans le volume, se mettent à jour.
+    # Pas d'éditeur de fichiers dans l'admin.
+    WORDPRESS_CONFIG_EXTRA: |
+      define('WP_AUTO_UPDATE_CORE', false);
+      define('DISALLOW_FILE_EDIT', true);
+  secret:
+    - WORDPRESS_DB_PASSWORD
+    - WORDPRESS_TABLE_PREFIX
+    - WORDPRESS_AUTH_KEY
+    - WORDPRESS_SECURE_AUTH_KEY
+    - WORDPRESS_LOGGED_IN_KEY
+    - WORDPRESS_NONCE_KEY
+    - WORDPRESS_AUTH_SALT
+    - WORDPRESS_SECURE_AUTH_SALT
+    - WORDPRESS_LOGGED_IN_SALT
+    - WORDPRESS_NONCE_SALT
+
+# Thèmes, plugins, médias. Volume nommé, sauvegardé par restic.
+volumes:
+  - techilearned_wp_content:/var/www/html/wp-content
+
+accessories:
+  # Conteneur : techilearned-db, joignable depuis WordPress sur le réseau kamal.
+  db:
+    image: mariadb:11.8
+    host: 54.39.105.226
+    # Aucun port publié.
+    env:
+      clear:
+        MARIADB_DATABASE: techilearned
+        MARIADB_USER: techilearned
+      secret:
+        - MARIADB_PASSWORD
+        - MARIADB_ROOT_PASSWORD
+    volumes:
+      - techilearned_db:/var/lib/mysql
+    options:
+      restart: unless-stopped

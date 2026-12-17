@@ -15,7 +15,7 @@ Tout est décrit dans le dépôt `kimsufi-infra` et déployé par GitHub Actions
 | 2. Garage | stockage S3 local pour les sauvegardes | Kamal (service annexe) | `garage.yml` |
 | 3. Sauvegardes | dumps et fichiers, chiffrés par restic vers Garage | Ansible et cron | `backup.yml` |
 | 4. mydoc | appli, serveur collab, Postgres | Kamal | `deploy-app.yml` |
-| 5. techilearned | WordPress, MariaDB | Kamal | `build-techilearned.yml` |
+| 5. techilearned | WordPress, MariaDB | Kamal | `techilearned.yml` |
 
 Les sauvegardes passent après la création des deux bases, et la bascule DNS de techilearned.com vient en dernier, une fois les sauvegardes testées.
 
@@ -269,14 +269,35 @@ Architecture retenue (testée en local : build de l'image, migrations, `/login` 
 
 ## Phase 5 : brique 5, techilearned (jusqu'à la répétition)
 
-1. Exporter le site d'origine : dump de la base, `wp-content`, préfixe des tables, clés et salts de `wp-config.php`. Les mettre dans les secrets `TECHI_*`.
-2. Construire l'image, puis lancer **directement** le déploiement manuel avec `setup = true`, sans attendre un échec : un healthcheck sur un fichier statique passerait même sans base.
-3. Importer la base :
-   - si le site d'origine tourne sous MySQL 8, remplacer d'abord la collation `utf8mb4_0900_ai_ci` dans le dump, que MariaDB refuse ;
-   - importer uniquement `wp-content`, jamais l'ancien `wp-config.php` ;
-   - les fichiers doivent appartenir à `www-data` (identifiant 33).
-4. Répéter sur `techi-test.oudard.org` avec `wp search-replace`, via l'image `wordpress:cli` (WP-CLI n'est pas dans l'image WordPress). Écrire ces commandes dans un script du dépôt pour pouvoir les rejouer le jour J.
-5. Vérifier que tous les plugins marchent sous PHP 8.3.
+Architecture retenue, testée en local : build de l'image, installation de WordPress, et import d'un faux dump MySQL 8 avec remplacement d'URL.
+
+- [techilearned/Dockerfile](techilearned/Dockerfile) part de `wordpress:7.2-php8.3-apache` et ajoute WP-CLI 3.0.1, copié depuis `wordpress:cli`. On peut ainsi lancer `docker exec -u www-data <conteneur> wp …`, sans les problèmes d'uid et de configuration d'un conteneur `wordpress:cli` séparé. Le fichier [php.ini](techilearned/php.ini) monte la limite d'upload à 64 Mo.
+- [techilearned/config/deploy.yml](techilearned/config/deploy.yml) :
+  - **Kamal construit l'image** et la pousse sur `ghcr.io/kolok/techilearned` avec le `GITHUB_TOKEN`. Il n'y a donc pas de workflow de build séparé, et le label `service` est ajouté automatiquement.
+  - Domaine `techi-test.oudard.org` en HTTPS. Le healthcheck vise un fichier statique (`/wp-includes/images/blank.gif`) et passe donc même avant l'import.
+  - Accessoire `db` (`techilearned-db`) en `mariadb:11.8` (LTS), sans port publié. Ses données sont dans le volume `techilearned_db`.
+  - `wp-content` est dans le volume `techilearned_wp_content`, sauvegardé par restic.
+  - `wp-config.php` est généré par l'image à partir des variables `WORDPRESS_*`. Les mises à jour automatiques du cœur sont désactivées, puisque le cœur vient de l'image, et l'éditeur de fichiers de l'admin aussi.
+  - **Les 8 clés et salts sont dérivés d'un seul secret**, `TECHI_WP_SALT_SEED`, par un sha256 calculé dans `.kamal/secrets`. Conséquence : l'import déconnecte les utilisateurs une fois.
+- [.github/workflows/techilearned.yml](.github/workflows/techilearned.yml) vérifie la config et lance shellcheck à chaque push. Le build et le déploiement ne partent qu'à la main, avec une option `setup`.
+- [techilearned/scripts/import.sh](techilearned/scripts/import.sh) se lance depuis le poste. Il envoie le dump et `wp-content` directement par SSH. Il recrée la base, corrige la collation MySQL 8 et ignore les `CREATE DATABASE` et `USE`. Il extrait `wp-content` avec le propriétaire uid 33. En option, il remplace les URL (http et https, avec et sans www, en gérant les données sérialisées). Il finit par `update-db`, puis vide le cache et régénère les permaliens.
+- Le rôle `docker` purge chaque semaine les volumes anonymes : l'image WordPress en crée un par déploiement.
+
+Étapes :
+
+1. **Exporter le site d'origine** :
+   - le dump de la base (`.sql` ou `.sql.gz`), avec `mysqldump`, phpMyAdmin ou l'outil de l'hébergeur ;
+   - `wp-content` en `.tar.gz`. Retirer au besoin les caches et les anciennes sauvegardes (`cache/`, `updraft/`, `ai1wm-backups/`…) ;
+   - le **préfixe des tables**, à lire dans `$table_prefix` de l'ancien `wp-config.php`. C'est la seule information à reprendre de ce fichier.
+2. Ajouter les secrets `TECHI_DB_PASSWORD` et `TECHI_DB_ROOT_PASSWORD` (`openssl rand -hex 32` chacun), `TECHI_WP_SALT_SEED` (`openssl rand -hex 32`) et `TECHI_TABLE_PREFIX` (par exemple `wp_`).
+3. Lancer le workflow techilearned avec `setup` coché. Kamal construit l'image, démarre MariaDB et WordPress. Le site affiche l'installation de WordPress : **ne pas la faire**.
+4. Importer en répétition, depuis le poste :
+
+   ```bash
+   techilearned/scripts/import.sh dump.sql.gz wp-content.tar.gz https://techilearned.com https://techi-test.oudard.org
+   ```
+
+5. Vérifier sur `https://techi-test.oudard.org` : pages, images, connexion à l'admin, formulaires. Vérifier aussi que les plugins fonctionnent sous PHP 8.3 (Outils, Santé du site, et le journal du conteneur).
 
 ## Phase 6 : brique 3, sauvegardes
 

@@ -62,3 +62,16 @@
     name: docker
     state: started
     enabled: true
+
+# L'image wordpress déclare VOLUME /var/www/html : chaque déploiement Kamal
+# laisse un volume anonyme orphelin. Depuis Docker 23, `volume prune` ne
+# supprime que les volumes ANONYMES inutilisés : les volumes nommés (bases,
+# Garage, wp-content, uploads) ne sont jamais touchés.
+- name: Nettoyer chaque semaine les volumes anonymes inutilisés
+  ansible.builtin.cron:
+    name: docker volume prune
+    user: root
+    weekday: "0"
+    hour: "5"
+    minute: "0"
+    job: docker volume prune -f > /dev/null
