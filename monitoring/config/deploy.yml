@@ -1,0 +1,124 @@
+# Monitoring : Beszel (matériel + conteneurs) et Dozzle (logs), en accessoires Kamal.
+# Comme pour Garage, il n'y a pas d'appli à déployer : seules les commandes
+# `kamal accessory ...` sont utilisées (workflow monitoring.yml).
+# service/image/servers/builder ne sont là que parce que Kamal les exige.
+#
+# Les deux interfaces passent par kamal-proxy (HTTPS, Let's Encrypt) : kamal-proxy
+# doit déjà tourner sur le serveur (démarré par le premier `kamal setup` de mydoc).
+service: monitoring
+image: henrygd/beszel
+
+servers:
+  - 54.39.105.226
+
+ssh:
+  user: deploy
+
+builder:
+  arch: amd64
+
+# Images publiques de Docker Hub : registre fictif, comme pour Garage, pour que
+# Kamal ne tente aucun `docker login` (voir garage/config/deploy.yml).
+registry:
+  server: localhost:5555
+
+accessories:
+  # Conteneur : monitoring-hub. Tableau de bord Beszel sur https://monitor.oudard.org.
+  hub:
+    # Avant de changer de version : lire les notes de version. Hub et agent
+    # doivent rester à la même version.
+    image: henrygd/beszel:0.21.2
+    host: 54.39.105.226
+    # Publié UNIQUEMENT sur 127.0.0.1 (Docker contourne ufw) : c'est par là que
+    # l'agent, sur le réseau de l'hôte, se connecte au hub. Le public passe par
+    # kamal-proxy, sur le réseau kamal.
+    port: "127.0.0.1:8090:8090"
+    proxy:
+      host: monitor.oudard.org
+      ssl: true
+      app_port: 8090
+      # Mises à jour en direct (SSE de PocketBase) : pas de tampon.
+      buffering:
+        requests: false
+        responses: false
+      healthcheck:
+        path: /api/health
+        interval: 2
+    env:
+      clear:
+        APP_URL: https://monitor.oudard.org
+      secret:
+        # Lus une seule fois, à la création de la base (premier boot) : compte
+        # admin créé d'office, personne ne peut le prendre avant toi.
+        - USER_EMAIL
+        - USER_PASSWORD
+    # Comptes, systèmes, alertes et historique. Sauvegardé par restic.
+    volumes:
+      - monitoring_beszel:/beszel_data
+    options:
+      restart: unless-stopped
+
+  # Conteneur : monitoring-agent. Collecte les métriques de l'hôte et des conteneurs.
+  agent:
+    image: henrygd/beszel-agent:0.21.2
+    host: 54.39.105.226
+    # Réseau de l'hôte : statistiques réseau des vraies interfaces, et accès au
+    # hub par 127.0.0.1:8090. Aucun port publié par Docker ; ufw s'applique.
+    network: host
+    env:
+      clear:
+        # L'agent se connecte lui-même au hub (WebSocket).
+        HUB_URL: http://127.0.0.1:8090
+        # Il écoute aussi en SSH (connexion dans l'autre sens) : sur 127.0.0.1 seulement.
+        LISTEN: 127.0.0.1:45876
+      secret:
+        # Fournis par le hub (« Add system ») : clé publique du hub et jeton de l'agent.
+        - KEY
+        - TOKEN
+    volumes:
+      # Lecture des conteneurs. Le :ro ne restreint pas l'API Docker.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Identité de l'agent, gardée d'un redémarrage à l'autre.
+      - monitoring_beszel_agent:/var/lib/beszel-agent
+    options:
+      restart: unless-stopped
+
+  # Conteneur : monitoring-logs. Dozzle sur https://logs.oudard.org.
+  logs:
+    image: amir20/dozzle:v11.6.3
+    host: 54.39.105.226
+    proxy:
+      host: logs.oudard.org
+      ssl: true
+      app_port: 8080
+      # Logs en flux continu (SSE) : pas de tampon.
+      buffering:
+        requests: false
+        responses: false
+      healthcheck:
+        path: /healthcheck
+        interval: 2
+    env:
+      clear:
+        DOZZLE_AUTH_PROVIDER: simple
+        DOZZLE_AUTH_TTL: 48h
+        # Fixés par l'environnement : non modifiables depuis l'interface.
+        # docker.sock vaut un accès root ; Dozzle ne doit que lire les logs.
+        DOZZLE_ENABLE_ACTIONS: "false"
+        DOZZLE_ENABLE_SHELL: "false"
+        DOZZLE_DISABLE_SETUP_WIZARD: "true"
+        DOZZLE_NO_ANALYTICS: "true"
+        DOZZLE_HOSTNAME: ks.oudard.org
+    files:
+      # Rendu par Kamal (ERB) : DOZZLE_PASSWORD, lu dans l'environnement
+      # de la CI, y est haché (bcrypt). Seul le hash part sur le serveur.
+      - local: config/dozzle-users.yml.erb
+        remote: /data/users.yml
+        mode: "0600"
+        options: ro
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Réglages des utilisateurs de Dozzle.
+      - monitoring_dozzle:/data
+    options:
+      restart: unless-stopped

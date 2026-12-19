@@ -1,0 +1,19 @@
+<%
+  # Rendu par Kamal au boot de l'accessoire logs, dans la CI. Le mot de passe
+  # vient du secret DOZZLE_PASSWORD et seul son hash bcrypt part sur le serveur
+  # (gem bcrypt installée par le workflow). Sans mot de passe, on écrit un hash
+  # invalide : aucune connexion possible, plutôt qu'un mot de passe vide accepté.
+  password = ENV.fetch("DOZZLE_PASSWORD", "")
+  hash =
+    if password.empty?
+      "!"
+    else
+      require "bcrypt"
+      BCrypt::Password.create(password, cost: 11)
+    end
+%>
+# Généré par Kamal (monitoring/config/dozzle-users.yml.erb), ne pas modifier.
+users:
+  admin:
+    name: Admin
+    password: "<%= hash %>"

@@ -1,0 +1,157 @@
+name: Monitoring (Kamal)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "monitoring/**"
+      - ".github/workflows/monitoring.yml"
+  pull_request:
+    paths:
+      - "monitoring/**"
+      - ".github/workflows/monitoring.yml"
+  workflow_dispatch:
+    inputs:
+      accessory:
+        description: "Accessoire : hub (Beszel), agent (Beszel), logs (Dozzle) ou all (dans cet ordre)"
+        type: choice
+        options: [all, hub, agent, logs]
+        default: all
+      action:
+        description: "Action (boot = première fois, reboot = après changement de config ou de version)"
+        type: choice
+        options: [details, logs, boot, reboot, restart]
+        default: details
+
+permissions:
+  contents: read
+
+env:
+  KAMAL_VERSION: "2.12.0"
+  # Hachage du mot de passe de Dozzle dans config/dozzle-users.yml.erb.
+  BCRYPT_VERSION: "3.1.22"
+
+jobs:
+  # À chaque push ou pull request : vérifie seulement la config, sans toucher au serveur.
+  validate:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: monitoring
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: |
+          gem install kamal -v "$KAMAL_VERSION" --no-document
+          gem install bcrypt -v "$BCRYPT_VERSION" --no-document
+      - name: kamal config
+        env:
+          BESZEL_USER_EMAIL: dummy@example.org
+          BESZEL_USER_PASSWORD: dummy
+          BESZEL_AGENT_KEY: dummy
+          BESZEL_AGENT_TOKEN: dummy
+          DOZZLE_PASSWORD: dummy
+        run: kamal config > /dev/null && echo "Configuration valide"
+      - name: users.yml de Dozzle (hash bcrypt valide, sans le mot de passe)
+        env:
+          DOZZLE_PASSWORD: "dummy-password"
+        run: |
+          ruby -rerb -ryaml -rbcrypt -e '
+            out = ERB.new(File.read("config/dozzle-users.yml.erb")).result
+            abort "le mot de passe apparaît dans le fichier" if out.include?(ENV["DOZZLE_PASSWORD"])
+            hash = YAML.safe_load(out).dig("users", "admin", "password")
+            abort "hash invalide" unless BCrypt::Password.new(hash) == ENV["DOZZLE_PASSWORD"]
+            ENV.delete("DOZZLE_PASSWORD")
+            empty = YAML.safe_load(ERB.new(File.read("config/dozzle-users.yml.erb")).result).dig("users", "admin", "password")
+            abort "sans mot de passe, le hash doit être invalide" unless empty == "!"
+            puts "users.yml OK"'
+
+  # Uniquement à la main : agit sur le serveur.
+  run:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: kimsufi
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: monitoring
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: |
+          gem install kamal -v "$KAMAL_VERSION" --no-document
+          gem install bcrypt -v "$BCRYPT_VERSION" --no-document
+
+      - name: Charger la clé SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$SSH_KNOWN_HOSTS" || { echo "::error::Secret SSH_KNOWN_HOSTS manquant"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+      - name: kamal accessory ${{ inputs.action }} ${{ inputs.accessory }}
+        env:
+          ACCESSORY: ${{ inputs.accessory }}
+          ACTION: ${{ inputs.action }}
+          BESZEL_USER_EMAIL: ${{ secrets.BESZEL_USER_EMAIL }}
+          BESZEL_USER_PASSWORD: ${{ secrets.BESZEL_USER_PASSWORD }}
+          BESZEL_AGENT_KEY: ${{ secrets.BESZEL_AGENT_KEY }}
+          BESZEL_AGENT_TOKEN: ${{ secrets.BESZEL_AGENT_TOKEN }}
+          DOZZLE_PASSWORD: ${{ secrets.DOZZLE_PASSWORD }}
+        run: |
+          # Secrets exigés par accessoire, seulement quand le conteneur est (re)créé :
+          # le hub doit pouvoir démarrer avant que ceux de l'agent existent.
+          required() {
+            case "$1" in
+              hub) echo BESZEL_USER_EMAIL BESZEL_USER_PASSWORD ;;
+              agent) echo BESZEL_AGENT_KEY BESZEL_AGENT_TOKEN ;;
+              logs) echo DOZZLE_PASSWORD ;;
+            esac
+          }
+
+          if [ "$ACCESSORY" = all ]; then candidates="hub agent logs"; else candidates="$ACCESSORY"; fi
+
+          # Avec « all », un accessoire dont les secrets manquent est ignoré (avertissement),
+          # ce qui permet de démarrer le hub avant d'avoir la clé et le token de l'agent.
+          # Un accessoire nommé explicitement, lui, échoue.
+          names=""
+          for name in $candidates; do
+            missing=""
+            if [ "$ACTION" = boot ] || [ "$ACTION" = reboot ]; then
+              for s in $(required "$name"); do
+                test -n "${!s}" || missing="$missing $s"
+              done
+            fi
+            if [ -z "$missing" ]; then
+              names="$names $name"
+            elif [ "$ACCESSORY" = all ]; then
+              echo "::warning::$name ignoré, secret(s) manquant(s) :$missing"
+            else
+              echo "::error::Secret(s) manquant(s) pour $name :$missing"
+              exit 1
+            fi
+          done
+          test -n "$names" || { echo "::error::Aucun accessoire à traiter"; exit 1; }
+
+          for name in $names; do
+            echo "::group::$ACTION $name"
+            if [ "$ACTION" = logs ]; then
+              kamal accessory logs "$name" --lines 200
+            else
+              kamal accessory "$ACTION" "$name"
+            fi
+            echo "::endgroup::"
+          done
