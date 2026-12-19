@@ -71,8 +71,11 @@ accessories:
         HUB_URL: http://127.0.0.1:8090
         # Il écoute aussi en SSH (connexion dans l'autre sens) : sur 127.0.0.1 seulement.
         LISTEN: 127.0.0.1:45876
+        # Nom du système dans le hub, créé automatiquement à la première connexion.
+        SYSTEM_NAME: ks
       secret:
-        # Fournis par le hub (« Add system ») : clé publique du hub et jeton de l'agent.
+        # KEY : clé publique du hub, lue par le workflow dans l'API du hub à chaque boot.
+        # TOKEN : secret BESZEL_AGENT_TOKEN, choisi par nous (voir monitoring.yml).
         - KEY
         - TOKEN
     volumes:

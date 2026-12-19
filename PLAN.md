@@ -317,6 +317,7 @@ Code : [monitoring/config/deploy.yml](monitoring/config/deploy.yml) et [.github/
 - **Beszel** (`hub`, `agent`) sur `monitor.oudard.org` : CPU, RAM, disque, réseau, températures, et chaque conteneur, avec des alertes.
   - Le hub est exposé par kamal-proxy (accessoire avec `proxy:`) et publié sur `127.0.0.1:8090` pour l'agent.
   - L'agent est sur le réseau de l'hôte et se connecte lui-même au hub, en WebSocket (`HUB_URL`, `KEY`, `TOKEN`). Il écoute sur `127.0.0.1:45876` seulement.
+  - **Enregistrement de l'agent entièrement en CI.** Le workflow se connecte à l'API du hub avec le compte admin, y lit la clé publique (`/api/beszel/info`) et active un token universel temporaire égal au secret `BESZEL_AGENT_TOKEN`. Il démarre ensuite l'agent, attend que le système `ks` soit `up`, puis désactive le token universel. Le hub garde le token dans l'empreinte de l'agent, qui reste accepté après les redémarrages. Testé en local avec Beszel 0.21.2 : démarrage, redémarrage du hub et de l'agent, `reboot` sans doublon, mauvais mot de passe.
   - Le compte admin est créé au premier démarrage depuis `BESZEL_USER_EMAIL` et `BESZEL_USER_PASSWORD` : personne ne peut le prendre avant toi.
 - **Dozzle** (`logs`) sur `logs.oudard.org` : les logs de tous les conteneurs.
   - Authentification `simple`, avec un `users.yml` rendu par Kamal (ERB) : le secret `DOZZLE_PASSWORD` y est haché en bcrypt dans la CI, et seul le hash part sur le serveur.

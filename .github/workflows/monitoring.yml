@@ -50,7 +50,6 @@ jobs:
         env:
           BESZEL_USER_EMAIL: dummy@example.org
           BESZEL_USER_PASSWORD: dummy
-          BESZEL_AGENT_KEY: dummy
           BESZEL_AGENT_TOKEN: dummy
           DOZZLE_PASSWORD: dummy
         run: kamal config > /dev/null && echo "Configuration valide"
@@ -106,26 +105,25 @@ jobs:
         env:
           ACCESSORY: ${{ inputs.accessory }}
           ACTION: ${{ inputs.action }}
+          HUB_PUBLIC_URL: https://monitor.oudard.org
           BESZEL_USER_EMAIL: ${{ secrets.BESZEL_USER_EMAIL }}
           BESZEL_USER_PASSWORD: ${{ secrets.BESZEL_USER_PASSWORD }}
-          BESZEL_AGENT_KEY: ${{ secrets.BESZEL_AGENT_KEY }}
           BESZEL_AGENT_TOKEN: ${{ secrets.BESZEL_AGENT_TOKEN }}
           DOZZLE_PASSWORD: ${{ secrets.DOZZLE_PASSWORD }}
         run: |
-          # Secrets exigés par accessoire, seulement quand le conteneur est (re)créé :
-          # le hub doit pouvoir démarrer avant que ceux de l'agent existent.
+          # Secrets exigés par accessoire, seulement quand le conteneur est (re)créé.
+          # L'agent se connecte au hub avec le compte admin pour l'enregistrer.
           required() {
             case "$1" in
               hub) echo BESZEL_USER_EMAIL BESZEL_USER_PASSWORD ;;
-              agent) echo BESZEL_AGENT_KEY BESZEL_AGENT_TOKEN ;;
+              agent) echo BESZEL_USER_EMAIL BESZEL_USER_PASSWORD BESZEL_AGENT_TOKEN ;;
               logs) echo DOZZLE_PASSWORD ;;
             esac
           }
 
           if [ "$ACCESSORY" = all ]; then candidates="hub agent logs"; else candidates="$ACCESSORY"; fi
 
-          # Avec « all », un accessoire dont les secrets manquent est ignoré (avertissement),
-          # ce qui permet de démarrer le hub avant d'avoir la clé et le token de l'agent.
+          # Avec « all », un accessoire dont les secrets manquent est ignoré (avertissement).
           # Un accessoire nommé explicitement, lui, échoue.
           names=""
           for name in $candidates; do
@@ -146,10 +144,64 @@ jobs:
           done
           test -n "$names" || { echo "::error::Aucun accessoire à traiter"; exit 1; }
 
+          # --- API du hub Beszel, pour enregistrer l'agent sans passer par l'interface ---
+          hub_api() {
+            curl -fsS --retry 3 -H 'Content-Type: application/json' "$@"
+          }
+          # Juste après le boot du hub, le certificat HTTPS peut être en cours d'émission.
+          wait_hub() {
+            for _ in $(seq 1 30); do
+              curl -fsS -o /dev/null "$HUB_PUBLIC_URL/api/health" && return 0
+              sleep 3
+            done
+            echo "::error::Le hub ne répond pas sur $HUB_PUBLIC_URL"
+            return 1
+          }
+          hub_login() {
+            wait_hub
+            BESZEL_JWT=$(hub_api -X POST "$HUB_PUBLIC_URL/api/collections/users/auth-with-password" \
+              -d "$(jq -n --arg i "$BESZEL_USER_EMAIL" --arg p "$BESZEL_USER_PASSWORD" '{identity: $i, password: $p}')" \
+              | jq -r '.token // empty')
+            test -n "$BESZEL_JWT" || { echo "::error::Connexion au hub refusée (BESZEL_USER_EMAIL / BESZEL_USER_PASSWORD)"; return 1; }
+            echo "::add-mask::$BESZEL_JWT"
+          }
+          # Token universel éphémère : le hub crée le système à la première connexion
+          # de l'agent et retient le token dans son empreinte. On le désactive ensuite ;
+          # l'agent, déjà connu, continue d'être accepté avec ce même token.
+          universal_token() {
+            hub_api -X POST "$HUB_PUBLIC_URL/api/beszel/universal-token" -H "Authorization: $BESZEL_JWT" \
+              -d "$(jq -n --arg t "$BESZEL_AGENT_TOKEN" --argjson e "$1" '{token: $t, enable: $e, permanent: 0}')" > /dev/null
+          }
+          wait_agent_up() {
+            for _ in $(seq 1 30); do
+              status=$(hub_api -G "$HUB_PUBLIC_URL/api/collections/systems/records" -H "Authorization: $BESZEL_JWT" \
+                --data-urlencode "filter=name='ks'" | jq -r '.items[0].status // "absent"')
+              [ "$status" = up ] && { echo "Système ks : up"; return 0; }
+              sleep 2
+            done
+            echo "::error::Le système ks n'est pas passé à up (dernier état : $status)"
+            return 1
+          }
+          boot_agent() {
+            hub_login
+            # Clé publique du hub : lue à chaque boot, ce n'est pas un secret à stocker.
+            BESZEL_AGENT_KEY=$(hub_api "$HUB_PUBLIC_URL/api/beszel/info" -H "Authorization: $BESZEL_JWT" | jq -r '.key // empty')
+            test -n "$BESZEL_AGENT_KEY" || { echo "::error::Clé publique du hub introuvable"; return 1; }
+            export BESZEL_AGENT_KEY
+            universal_token 1
+            trap 'universal_token 0 || echo "::warning::Token universel non désactivé (il expire seul en 1 h)"' EXIT
+            kamal accessory "$ACTION" agent
+            wait_agent_up
+            universal_token 0
+            trap - EXIT
+          }
+
           for name in $names; do
             echo "::group::$ACTION $name"
             if [ "$ACTION" = logs ]; then
               kamal accessory logs "$name" --lines 200
+            elif [ "$name" = agent ] && { [ "$ACTION" = boot ] || [ "$ACTION" = reboot ]; }; then
+              boot_agent
             else
               kamal accessory "$ACTION" "$name"
             fi
