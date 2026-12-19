@@ -29,5 +29,6 @@ backup_mariadb_containers:
 backup_docker_volumes:
   - mydoc_uploads
   - techilearned_wp_content
+  - monitoring_beszel # Beszel : comptes, systèmes, règles d'alerte, historique
 
 backup_retention: --keep-daily 7 --keep-weekly 4 --keep-monthly 6

@@ -16,6 +16,7 @@ Tout est décrit dans le dépôt `kimsufi-infra` et déployé par GitHub Actions
 | 3. Sauvegardes | dumps et fichiers, chiffrés par restic vers Garage | Ansible et cron | `backup.yml` |
 | 4. mydoc | appli, serveur collab, Postgres | Kamal | `deploy-app.yml` |
 | 5. techilearned | WordPress, MariaDB | Kamal | `techilearned.yml` |
+| 6. Monitoring | Beszel (matériel et conteneurs), Dozzle (logs) | Kamal (services annexes) | `monitoring.yml` |
 
 Les sauvegardes passent après la création des deux bases, et la bascule DNS de techilearned.com vient en dernier, une fois les sauvegardes testées.
 
@@ -68,7 +69,7 @@ A chaque étape, tu mets à jour le README.md avec les explications
    - Disposition réelle sur ce serveur (2 × ~420 Gio) : `/boot` 1 Gio en RAID 1, `/` (410 Gio, `/dev/md3`) en RAID 1, et la partition swap d'OVH (2 × 512 Mio, hors RAID) **conservée**. Le fichier `/swapfile` du rôle `base` s'y ajoute.
 3. Vérifier l'utilisateur par défaut avec `ssh -i ~/.ssh/id_ed25519_kimsufi ubuntu@54.39.105.226`. Sur les modèles OVH, c'est en général `ubuntu`, et root est désactivé.
 4. Récupérer l'empreinte du serveur avec `ssh-keyscan 54.39.105.226` (et `ssh-keyscan ks.oudard.org` une fois le DNS propagé, pour que les deux noms soient reconnus). La comparer à ce qu'affiche `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` dans ta session, puis la mettre dans le secret `SSH_KNOWN_HOSTS`. Chaque réinstallation change cette empreinte.
-5. DNS : créer des enregistrements A vers `54.39.105.226` pour `ks.oudard.org` (le nom d'hôte), `mydoc.oudard.org` et `techi-test.oudard.org` dès maintenant, pour laisser le temps à la propagation. Optionnel : régler le reverse DNS de l'IP sur `ks.oudard.org` dans le manager OVH (rubrique IP).
+5. DNS : créer des enregistrements A vers `54.39.105.226` pour `ks.oudard.org` (le nom d'hôte), `mydoc.oudard.org`, `techi-test.oudard.org`, `monitor.oudard.org` et `logs.oudard.org` dès maintenant, pour laisser le temps à la propagation. Optionnel : régler le reverse DNS de l'IP sur `ks.oudard.org` dans le manager OVH (rubrique IP).
 6. Sur ton poste, ajouter dans `~/.ssh/config` :
 
    ```ssh-config
@@ -309,6 +310,31 @@ Architecture retenue, testée en local : build de l'image, installation de WordP
    - ajouter un deuxième ping healthchecks.io à la fin.
 4. **Tester une restauration des deux bases** depuis la copie locale, dans des bases de test.
 
+## Phase 6 bis : brique 6, monitoring
+
+Code : [monitoring/config/deploy.yml](monitoring/config/deploy.yml) et [.github/workflows/monitoring.yml](.github/workflows/monitoring.yml). Versions retenues : Beszel **0.21.2** et Dozzle **v11.6.3**, vérifiées le 18/12/2026. Le modèle est celui de Garage : uniquement des accessoires, une validation à chaque push, et des actions sur le serveur seulement à la main.
+
+- **Beszel** (`hub`, `agent`) sur `monitor.oudard.org` : CPU, RAM, disque, réseau, températures, et chaque conteneur, avec des alertes.
+  - Le hub est exposé par kamal-proxy (accessoire avec `proxy:`) et publié sur `127.0.0.1:8090` pour l'agent.
+  - L'agent est sur le réseau de l'hôte et se connecte lui-même au hub, en WebSocket (`HUB_URL`, `KEY`, `TOKEN`). Il écoute sur `127.0.0.1:45876` seulement.
+  - Le compte admin est créé au premier démarrage depuis `BESZEL_USER_EMAIL` et `BESZEL_USER_PASSWORD` : personne ne peut le prendre avant toi.
+- **Dozzle** (`logs`) sur `logs.oudard.org` : les logs de tous les conteneurs.
+  - Authentification `simple`, avec un `users.yml` rendu par Kamal (ERB) : le secret `DOZZLE_PASSWORD` y est haché en bcrypt dans la CI, et seul le hash part sur le serveur.
+  - Actions, shell et assistant d'installation désactivés par l'environnement.
+- **Pas de tampon dans kamal-proxy** pour les deux : leurs interfaces sont en flux continu (SSE).
+- **Aucun changement à Ansible ni à ufw** : rien n'est publié en dehors de kamal-proxy. Le volume `monitoring_beszel` est ajouté aux sauvegardes.
+- **Disponibilité** : des checks externes (UptimeRobot ou équivalent) sur les sites et sur `monitor.oudard.org`, parce que le monitoring tombe avec le serveur.
+
+Étapes : voir le README, section « 10. Monitoring ». Une fois validé, poser le tag `brique-6-ok`.
+
+Vérifications :
+
+- `nmap -p 8090,8080,45876 54.39.105.226` depuis l'extérieur : tous les ports sont fermés ;
+- Dozzle refuse l'accès sans identifiants ;
+- le disque affiché par Beszel correspond à `df -h /`. Sinon, monter `/:/extra-filesystems/root:ro` dans l'agent ;
+- une alerte de test arrive bien ;
+- `volume-monitoring_beszel.tar` est présent dans le snapshot restic suivant.
+
 ## Phase 7 : bascule de techilearned.com
 
 1. Vérifier où sont gérés la zone DNS et les e-mails du domaine. S'ils sont chez l'hébergeur actuel, ne pas résilier à l'aveugle.
@@ -330,4 +356,5 @@ Architecture retenue, testée en local : build de l'image, installation de WordP
 - **La vraie sauvegarde est la copie locale.** Garage est sur le même disque que la prod. Les deux alertes healthchecks.io, côté serveur et côté maison, sont indispensables, et un Mac en veille ne lance pas ses tâches.
 - **Au premier passage Ansible, garder la session ouverte** jusqu'à avoir vérifié l'accès `ops` depuis un autre terminal.
 - **Poser un tag git chaque fois qu'une brique est validée**, pour pouvoir revenir à une version qui marchait.
+- **Le RAID n'est pas surveillé** : Beszel ne lit pas `/proc/mdstat`. Piste : un cron qui pingue healthchecks.io tant que le RAID est sain.
 - **Penser à l'expiration des tokens GitHub.** Le jour où l'un expire, les déploiements échouent sans prévenir.

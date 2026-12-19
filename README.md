@@ -1,6 +1,6 @@
 # kimsufi-infra
 
-Infrastructure du serveur Kimsufi `ks.oudard.org` : système, Docker, utilisateurs, SSH et pare-feu, décrits avec Ansible et appliqués par GitHub Actions. Le plan complet, avec les briques suivantes (Garage, sauvegardes, mydoc, techilearned), est dans [PLAN.md](PLAN.md).
+Infrastructure du serveur Kimsufi `ks.oudard.org` : système, Docker, utilisateurs, SSH et pare-feu, décrits avec Ansible et appliqués par GitHub Actions. Le plan complet, avec les briques suivantes (Garage, sauvegardes, mydoc, techilearned, monitoring), est dans [PLAN.md](PLAN.md).
 
 Ce document décrit comment **installer** le serveur et comment le **réinstaller**. Aucun secret n'est versionné : ils sont tous dans l'environnement GitHub `production`.
 
@@ -64,6 +64,9 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `TECHI_WP_SALT_SEED` | secret | `openssl rand -hex 32`. Les 8 clés et salts de WordPress en sont dérivés. Le changer déconnecte tout le monde. | 5 |
 | `TECHI_TABLE_PREFIX` | secret | préfixe des tables du site d'origine (`$table_prefix`, souvent `wp_`) | 5 |
 | `RESTIC_PASSWORD`, `GARAGE_BACKUP_KEY_ID`, `GARAGE_BACKUP_KEY_SECRET`, `BACKUP_HEALTHCHECK_URL` | secrets | voir PLAN.md, phase 6 | 3 |
+| `BESZEL_USER_EMAIL`, `BESZEL_USER_PASSWORD` | secrets | compte admin de Beszel, créé au premier démarrage du hub | 6 |
+| `BESZEL_AGENT_KEY`, `BESZEL_AGENT_TOKEN` | secrets | clé publique et token affichés par le hub (« Add system ») | 6 |
+| `DOZZLE_PASSWORD` | secret | mot de passe de l'utilisateur `admin` de Dozzle, haché par la CI au démarrage | 6 |
 
 Dans le dépôt **kolok/mydoc** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
 
@@ -231,6 +234,54 @@ ssh deploy@ks
 docker exec -u www-data $(docker ps -q --filter label=service=techilearned --filter label=role=web) wp plugin list
 ```
 
+### 10. Monitoring (Beszel et Dozzle)
+
+Trois accessoires Kamal ([monitoring/config/deploy.yml](monitoring/config/deploy.yml)), pilotés par le workflow [monitoring.yml](.github/workflows/monitoring.yml) :
+
+| Accessoire | Conteneur | Rôle | Accès |
+| --- | --- | --- | --- |
+| `hub` | `monitoring-hub` | Beszel : tableau de bord, historique, alertes | `https://monitor.oudard.org` |
+| `agent` | `monitoring-agent` | Beszel : collecte CPU, RAM, disque, réseau, températures et conteneurs | aucun (réseau de l'hôte, 127.0.0.1 seulement) |
+| `logs` | `monitoring-logs` | Dozzle : logs de tous les conteneurs, en lecture seule | `https://logs.oudard.org` |
+
+- Les deux sites passent par kamal-proxy, qui doit déjà tourner : déployer mydoc d'abord.
+- L'agent se connecte lui-même au hub par `127.0.0.1:8090`. Aucun port n'est ouvert vers l'extérieur.
+- Dozzle a accès à `docker.sock`, ce qui équivaut à un accès root. Les actions (start, stop) et le shell sont désactivés par variables d'environnement, donc non modifiables depuis l'interface.
+- Volumes :
+  - `monitoring_beszel` : comptes, systèmes, alertes et historique, sauvegardé par restic ;
+  - `monitoring_beszel_agent` : identité de l'agent ;
+  - `monitoring_dozzle` : préférences.
+
+Mise en service, **une seule fois** :
+
+1. DNS : enregistrements A `monitor.oudard.org` et `logs.oudard.org` vers `54.39.105.226`.
+2. Secrets `BESZEL_USER_EMAIL` et `BESZEL_USER_PASSWORD` : le compte admin de Beszel, créé au premier démarrage, ce qui évite que quelqu'un le prenne avant toi. Ils ne servent plus ensuite : changer le mot de passe se fait dans l'interface.
+3. Workflow « Monitoring (Kamal) », accessoire **`hub`**, action **`boot`**. Se connecter sur `https://monitor.oudard.org`.
+4. Dans Beszel, « Add system » : nom `ks`, hôte `127.0.0.1`, port `45876`. Copier :
+   - la **clé publique** (`ssh-ed25519 …`) dans le secret `BESZEL_AGENT_KEY` ;
+   - le **token** dans le secret `BESZEL_AGENT_TOKEN`.
+5. Accessoire **`agent`**, action **`boot`**. Le système `ks` passe au vert, avec la liste des conteneurs dans l'onglet Docker.
+6. Mot de passe de Dozzle : le mettre dans le secret `DOZZLE_PASSWORD` (`gh` le demande au clavier), puis lancer l'accessoire **`logs`** avec l'action **`boot`**. L'utilisateur est `admin`.
+
+   ```bash
+   gh secret set DOZZLE_PASSWORD --env production --repo kolok/kimsufi-infra
+   ```
+
+   La CI le hache (bcrypt) au démarrage. Seul le hash part sur le serveur, dans `users.yml`. Pour changer le mot de passe : modifier le secret, puis lancer **`reboot`** sur `logs`.
+7. Alertes, dans Beszel (Paramètres, Notifications, puis l'icône de cloche du système) : une URL de notification (e-mail SMTP, ntfy ou Telegram), puis des seuils, par exemple disque > 80 %, RAM > 90 % et système injoignable. Elles sont stockées dans le volume, pas dans le dépôt.
+8. Disponibilité, **hors du serveur** : le monitoring tombe avec lui. Sur UptimeRobot (offre gratuite) ou équivalent, surveiller `https://mydoc.oudard.org/login`, `https://techi-test.oudard.org` (puis `https://techilearned.com`) et `https://monitor.oudard.org`. Ce dernier sert d'indicateur « serveur en vie ».
+
+Ensuite :
+
+- `details` et `logs` sont sans effet sur le serveur ;
+- `reboot` recrée le conteneur, après un changement de config ou de version ;
+- `restart` le redémarre simplement ;
+- `all` traite `hub`, `agent` et `logs`, dans cet ordre.
+
+Pour changer de version, modifier les tags dans `deploy.yml`, en gardant le hub et l'agent Beszel à la même version, pousser, puis lancer `reboot` sur `all`.
+
+Ce que Beszel ne surveille pas : l'état du RAID (`cat /proc/mdstat`) et le SMART des NVMe, qui demanderait un agent privilégié.
+
 ---
 
 ## Réinstallation
@@ -252,7 +303,12 @@ Une réinstallation **efface tout le disque** : conteneurs, bases, Garage et sau
 7. Garage : workflow avec l'action `boot`, puis refaire l'initialisation ([étape 7](#7-garage-stockage-s3-des-sauvegardes)). Les clés S3 sont nouvelles, il faut donc mettre à jour `GARAGE_BACKUP_KEY_*` et la configuration rclone de la machine maison.
 8. mydoc : workflow « Déploiement mydoc » avec `setup` coché, puis restauration de la base et du volume `mydoc_uploads` depuis la sauvegarde.
 9. techilearned : workflow avec `setup` coché, puis `import.sh` avec le dump et le `wp-content` tirés de la sauvegarde.
-10. Briques suivantes, une fois écrites : les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
+10. Monitoring, après mydoc, qui démarre kamal-proxy : workflow Monitoring, `hub` puis `boot`. Deux cas :
+    - **base neuve** : le hub recrée le compte admin depuis les secrets. Refaire « Add system », mettre à jour `BESZEL_AGENT_KEY` et `BESZEL_AGENT_TOKEN`, puis recréer les alertes ;
+    - **restauration** : restaurer le volume `monitoring_beszel` avant le boot. La clé et le token restent valables.
+
+    Ensuite, `agent`, puis `logs`, avec l'action `boot` ([étape 10](#10-monitoring-beszel-et-dozzle)).
+11. Briques suivantes, une fois écrites : les déploiements mydoc et techilearned avec `setup = true`, et restaurer les bases depuis la copie maison. Cette partie sera détaillée au fur et à mesure (voir PLAN.md).
 
 Si la version d'Ubuntu change, adapter d'abord la vérification de [roles/preflight](ansible/roles/preflight/tasks/main.yml). Sinon, le playbook refuse de tourner.
 
