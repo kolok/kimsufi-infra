@@ -22,6 +22,8 @@ backup_cron_minute: "30"
 backup_postgres_containers:
   - name: mydoc-db
     user: mydoc # POSTGRES_USER de l'accessoire (mydoc/config/deploy.yml)
+  - name: cosqua-db
+    user: cosqua # POSTGRES_USER de l'accessoire (cosqua/config/deploy.yml)
 backup_mariadb_containers:
   - name: techilearned-db
 

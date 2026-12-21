@@ -1,0 +1,121 @@
+name: Déploiement cosqua (Kamal)
+
+on:
+  # Déclenché par le workflow Release de kolok/cosqua (INFRA_DISPATCH_TOKEN).
+  repository_dispatch:
+    types: [deploy-cosqua]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit de kolok/cosqua à déployer (sha complet, image ghcr.io/kolok/cosqua:<sha>)"
+        required: true
+      setup:
+        description: "Premier déploiement (kamal setup : proxy, Postgres, appli)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "cosqua/**"
+      - ".github/workflows/cosqua.yml"
+  pull_request:
+    paths:
+      - "cosqua/**"
+      - ".github/workflows/cosqua.yml"
+
+permissions:
+  contents: read
+  packages: read # GITHUB_TOKEN : lecture de ghcr.io/kolok/cosqua
+
+env:
+  KAMAL_VERSION: "2.12.0"
+
+jobs:
+  # À chaque push ou pull request : vérifie seulement la config.
+  validate:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: cosqua
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+      - name: kamal config
+        env:
+          COSQUA_DB_PASSWORD: dummy
+          COSQUA_AUTH_SECRET: dummy
+          COSQUA_ENCRYPTION_KEY: dummy
+        run: kamal config --version=validate > /dev/null && echo "Configuration valide"
+
+  deploy:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: kimsufi
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: cosqua
+    steps:
+      # En premier : le dossier cosqua/ (working-directory par défaut) doit exister.
+      - uses: actions/checkout@v5
+
+      - name: Déterminer le commit
+        id: sha
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          sha="${INPUT_SHA:-$PAYLOAD_SHA}"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha invalide : '$sha' (attendu : 40 caractères hexadécimaux)"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Déploiement de kolok/cosqua@$sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+
+      - name: Charger la clé SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$SSH_KNOWN_HOSTS" || { echo "::error::Secret SSH_KNOWN_HOSTS manquant"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+      - name: kamal ${{ inputs.setup && 'setup' || 'deploy' }}
+        env:
+          SETUP: ${{ inputs.setup }}
+          SHA: ${{ steps.sha.outputs.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COSQUA_DB_PASSWORD: ${{ secrets.COSQUA_DB_PASSWORD }}
+          COSQUA_AUTH_SECRET: ${{ secrets.COSQUA_AUTH_SECRET }}
+          COSQUA_ENCRYPTION_KEY: ${{ secrets.COSQUA_ENCRYPTION_KEY }}
+          COSQUA_GITHUB_ID: ${{ secrets.COSQUA_GITHUB_ID }}
+          COSQUA_GITHUB_SECRET: ${{ secrets.COSQUA_GITHUB_SECRET }}
+          COSQUA_SMTP_HOST: ${{ secrets.COSQUA_SMTP_HOST }}
+          COSQUA_SMTP_USER: ${{ secrets.COSQUA_SMTP_USER }}
+          COSQUA_SMTP_PASSWORD: ${{ secrets.COSQUA_SMTP_PASSWORD }}
+        run: |
+          for s in COSQUA_DB_PASSWORD COSQUA_AUTH_SECRET COSQUA_ENCRYPTION_KEY; do
+            test -n "${!s}" || { echo "::error::Secret $s manquant"; exit 1; }
+          done
+          if [ "$SETUP" = "true" ]; then
+            kamal setup --skip-push --version "$SHA"
+          else
+            kamal deploy --skip-push --version "$SHA"
+          fi

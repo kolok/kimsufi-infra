@@ -60,6 +60,10 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `MYDOC_DB_PASSWORD` | secret | `openssl rand -hex 32` (il va dans une URL de connexion) | 4 |
 | `MYDOC_BETTER_AUTH_SECRET` | secret | `openssl rand -base64 32` | 4 |
 | `MYDOC_PROCONNECT_CLIENT_ID`, `MYDOC_PROCONNECT_CLIENT_SECRET` | secrets | facultatifs : absents, le bouton ProConnect est masqué | 4 |
+| `COSQUA_DB_PASSWORD` | secret | `openssl rand -hex 32` (il va dans une URL de connexion) | 4 bis |
+| `COSQUA_AUTH_SECRET` | secret | `openssl rand -base64 32` | 4 bis |
+| `COSQUA_ENCRYPTION_KEY` | secret | `openssl rand -base64 32`. **Ne jamais le changer** : les clés API des providers IA deviennent illisibles. | 4 bis |
+| `COSQUA_GITHUB_ID`, `COSQUA_GITHUB_SECRET`, `COSQUA_SMTP_HOST`, `COSQUA_SMTP_USER`, `COSQUA_SMTP_PASSWORD` | secrets | facultatifs : sans GitHub, le bouton est masqué ; sans SMTP, les liens de réinitialisation ne vont que dans les logs | 4 bis |
 | `TECHI_DB_PASSWORD`, `TECHI_DB_ROOT_PASSWORD` | secrets | `openssl rand -hex 32` chacun | 5 |
 | `TECHI_WP_SALT_SEED` | secret | `openssl rand -hex 32`. Les 8 clés et salts de WordPress en sont dérivés. Le changer déconnecte tout le monde. | 5 |
 | `TECHI_TABLE_PREFIX` | secret | préfixe des tables du site d'origine (`$table_prefix`, souvent `wp_`) | 5 |
@@ -68,7 +72,7 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `BESZEL_AGENT_TOKEN` | secret | `openssl rand -hex 32`. Identifie l'agent auprès du hub ; le changer oblige à supprimer le système `ks` dans Beszel avant un `reboot` de l'agent. | 6 |
 | `DOZZLE_PASSWORD` | secret | mot de passe de l'utilisateur `admin` de Dozzle, haché par la CI au démarrage | 6 |
 
-Dans le dépôt **kolok/mydoc** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
+Dans les dépôts **kolok/mydoc** et **kolok/cosqua** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
 
 ---
 
@@ -206,6 +210,38 @@ ssh deploy@ks docker logs --tail 100 $(ssh deploy@ks docker ps -q --filter label
 ssh deploy@ks docker exec -it mydoc-db psql -U mydoc mydoc
 ```
 
+### 8 bis. cosqua
+
+- L'image `ghcr.io/kolok/cosqua:<sha>` est construite par le workflow Release du dépôt cosqua, après une CI verte sur `main`.
+- Elle est déployée par [cosqua.yml](.github/workflows/cosqua.yml), avec la config [cosqua/config/deploy.yml](cosqua/config/deploy.yml).
+- Au démarrage, le conteneur applique les migrations Prisma en attente (`prisma migrate deploy`), puis lance Next.js. Si les migrations échouent, le healthcheck ne passe pas et l'ancienne version reste en service. Le seed n'est jamais lancé.
+- Conteneurs :
+  - `cosqua-web-<sha>` : Next.js, servi sur `https://cosqua.oudard.org`, `https://cosqua.com` et `https://cosqua.fr` (un certificat par domaine) ;
+  - `cosqua-db` : Postgres 17, sans port publié.
+- Volume : `cosqua_pg`.
+- Pas d'`AUTH_URL` : Auth.js prend l'hôte de la requête, ce qui permet la connexion sur chacun des trois domaines. La session reste propre à chaque domaine.
+
+1. DNS : des enregistrements A vers `54.39.105.226` pour `cosqua.oudard.org`, `cosqua.com` et `cosqua.fr`, **avant** le premier déploiement. Sinon, Let's Encrypt échoue.
+2. Le paquet GHCR `kolok/cosqua` doit être **public**, ou donner accès en lecture au dépôt `kimsufi-infra`.
+3. Premier déploiement : onglet Actions, « Déploiement cosqua (Kamal) », Run workflow, avec le **sha complet** du commit cosqua et la case **`setup`** cochée.
+4. Ensuite, créer `INFRA_DISPATCH_TOKEN` dans kolok/cosqua : chaque release sera alors déployée automatiquement.
+5. Super-admin, une seule fois : créer son compte sur `/signup`, puis le promouvoir :
+
+   ```bash
+   ssh deploy@ks docker exec cosqua-db psql -U cosqua cosqua -c "UPDATE \"User\" SET \"isSuperAdmin\" = true WHERE email = 'moi@example.org'"
+   ```
+
+   Attention : l'inscription est ouverte à tous.
+6. SSO GitHub : une OAuth App n'accepte qu'une URL de callback. Sur un seul domaine, par exemple `https://cosqua.fr/api/auth/callback/github`, le bouton GitHub ne marche que sur ce domaine.
+
+Dépannage :
+
+```bash
+ssh deploy@ks docker ps --filter label=service=cosqua
+ssh deploy@ks docker logs --tail 100 $(ssh deploy@ks docker ps -q --filter label=service=cosqua --filter label=role=web)
+ssh deploy@ks docker exec -it cosqua-db psql -U cosqua cosqua
+```
+
 ### 9. techilearned (WordPress)
 
 - Image construite par Kamal depuis [techilearned/Dockerfile](techilearned/Dockerfile) : WordPress 7.2, PHP 8.3, Apache, avec WP-CLI.
@@ -277,7 +313,7 @@ Mise en service, **une seule fois**, sans aucune étape dans l'interface de Besz
 5. Se connecter à `https://logs.oudard.org` avec l'utilisateur `admin` et `DOZZLE_PASSWORD`.
 6. Mot de passe de Dozzle : la CI le hache (bcrypt) au démarrage, et seul le hash part sur le serveur, dans `users.yml`. Pour le changer, modifier le secret, puis lancer **`reboot`** sur `logs`.
 7. Alertes, dans Beszel (Paramètres, Notifications, puis l'icône de cloche du système) : une URL de notification (e-mail SMTP, ntfy ou Telegram), puis des seuils, par exemple disque > 80 %, RAM > 90 % et système injoignable. Elles sont stockées dans le volume, pas dans le dépôt.
-8. Disponibilité, **hors du serveur** : le monitoring tombe avec lui. Sur UptimeRobot (offre gratuite) ou équivalent, surveiller `https://mydoc.oudard.org/login`, `https://techi-test.oudard.org` (puis `https://techilearned.com`) et `https://monitor.oudard.org`. Ce dernier sert d'indicateur « serveur en vie ».
+8. Disponibilité, **hors du serveur** : le monitoring tombe avec lui. Sur UptimeRobot (offre gratuite) ou équivalent, surveiller `https://mydoc.oudard.org/login`, `https://cosqua.fr/login`, `https://techi-test.oudard.org` (puis `https://techilearned.com`) et `https://monitor.oudard.org`. Ce dernier sert d'indicateur « serveur en vie ».
 
 Ensuite :
 
@@ -310,6 +346,9 @@ Une réinstallation **efface tout le disque** : conteneurs, bases, Garage et sau
 6. Lancer le workflow Serveur à la main ([étape 5](#5-configuration-complète-ci)), puis vérifier ([étape 6](#6-vérifier-puis-fermer-la-session-de-secours)).
 7. Garage : workflow avec l'action `boot`, puis refaire l'initialisation ([étape 7](#7-garage-stockage-s3-des-sauvegardes)). Les clés S3 sont nouvelles, il faut donc mettre à jour `GARAGE_BACKUP_KEY_*` et la configuration rclone de la machine maison.
 8. mydoc : workflow « Déploiement mydoc » avec `setup` coché, puis restauration de la base et du volume `mydoc_uploads` depuis la sauvegarde.
+
+   Même chose pour cosqua : workflow « Déploiement cosqua » avec `setup` coché, puis restauration de la base `cosqua-db` depuis la sauvegarde (elle contient les comptes).
+
 9. techilearned : workflow avec `setup` coché, puis `import.sh` avec le dump et le `wp-content` tirés de la sauvegarde.
 10. Monitoring, après mydoc, qui démarre kamal-proxy. Deux cas :
     - **base neuve** : le hub recrée le compte admin depuis les secrets, le workflow réenregistre l'agent. Il ne reste qu'à recréer les alertes ;

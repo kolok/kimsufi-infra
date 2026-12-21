@@ -1,0 +1,83 @@
+# cosqua : Next.js (standalone) + Postgres.
+# Image ghcr.io/kolok/cosqua:<sha> construite et publiée par le dépôt kolok/cosqua
+# (workflow Release). Au démarrage, le conteneur applique les migrations Prisma en
+# attente puis lance Next.js sur le port 3000 ; s'il échoue, le healthcheck ne passe
+# pas et Kamal garde l'ancienne version. Pas de seed : le super-admin se crée une
+# fois à la main (voir le README).
+# Déployée ici avec `kamal deploy --skip-push --version <sha>` (workflow cosqua.yml).
+service: cosqua
+image: kolok/cosqua
+
+servers:
+  web:
+    hosts:
+      - 54.39.105.226
+
+# Un certificat Let's Encrypt par domaine : les trois doivent pointer (A) sur
+# 54.39.105.226 avant le déploiement, sinon kamal-proxy ne peut pas l'obtenir.
+proxy:
+  hosts:
+    - cosqua.oudard.org
+    - cosqua.com
+    - cosqua.fr
+  ssl: true
+  app_port: 3000
+  healthcheck:
+    path: /login
+    interval: 2
+
+# Premier démarrage : migrations + démarrage de Next.js.
+deploy_timeout: 120
+
+ssh:
+  user: deploy
+
+builder:
+  arch: amd64
+
+# Lecture de ghcr.io/kolok/cosqua avec le GITHUB_TOKEN du
+# workflow (paquet public, ou accès accordé au dépôt kimsufi-infra).
+registry:
+  server: ghcr.io
+  username:
+    - KAMAL_REGISTRY_USERNAME
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+env:
+  clear:
+    # Pas d'AUTH_URL : Auth.js y renverrait tous les domaines (et la session,
+    # posée sur le domaine d'origine, serait perdue). Sans lui, Auth.js et les
+    # liens envoyés par email utilisent l'hôte de la requête.
+    AUTH_TRUST_HOST: "true"
+    SMTP_PORT: "587"
+    SMTP_FROM: "COSQUA <no-reply@oudard.org>"
+  secret:
+    - DATABASE_URL
+    - AUTH_SECRET
+    # Ne jamais changer : les clés API des providers IA deviennent illisibles.
+    - ENCRYPTION_KEY
+    # Facultatifs : vides, le bouton GitHub est masqué et les liens de
+    # réinitialisation de mot de passe ne partent que dans les logs.
+    - AUTH_GITHUB_ID
+    - AUTH_GITHUB_SECRET
+    - SMTP_HOST
+    - SMTP_USER
+    - SMTP_PASSWORD
+
+accessories:
+  # Conteneur : cosqua-db, joignable depuis l'appli sur le réseau kamal.
+  db:
+    image: postgres:17-alpine
+    host: 54.39.105.226
+    # Aucun port publié : la base n'est accessible que depuis le réseau Docker.
+    env:
+      clear:
+        POSTGRES_USER: cosqua
+        POSTGRES_DB: cosqua
+      secret:
+        - POSTGRES_PASSWORD
+    volumes:
+      - cosqua_pg:/var/lib/postgresql/data
+    options:
+      restart: unless-stopped
