@@ -73,7 +73,40 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `BESZEL_AGENT_TOKEN` | secret | `openssl rand -hex 32`. Identifie l'agent auprès du hub ; le changer oblige à supprimer le système `ks` dans Beszel avant un `reboot` de l'agent. | 6 |
 | `DOZZLE_PASSWORD` | secret | mot de passe de l'utilisateur `admin` de Dozzle, haché par la CI au démarrage | 6 |
 
-Dans les dépôts **kolok/mydoc**, **kolok/cosqua** et **kolok/quizz** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
+Dans les dépôts **kolok/mydoc**, **kolok/cosqua** et **kolok/quizz** : le secret `INFRA_DISPATCH_TOKEN`, qui permet à leur workflow Release de déclencher le déploiement ici. Voir [Token de déploiement automatique](#token-de-déploiement-automatique-infra_dispatch_token).
+
+### Token de déploiement automatique (`INFRA_DISPATCH_TOKEN`)
+
+Le workflow Release de chaque appli appelle `POST repos/kolok/kimsufi-infra/dispatches` (événements `deploy-mydoc`, `deploy-cosqua`, `deploy-quizz`), ce qui lance le workflow de déploiement correspondant ici. Sans ce secret, l'image est publiée mais rien n'est déployé.
+
+**À faire seulement après le premier déploiement manuel avec `setup` coché.** Les déploiements automatiques font un `kamal deploy` sans `setup`, qui ne démarre pas Postgres : avant le setup, ils échoueraient.
+
+GitHub ne permet pas de relire un secret. Pour une nouvelle appli, soit on réutilise la valeur d'un token existant si elle est dans le gestionnaire de mots de passe, puisqu'il donne accès à `kimsufi-infra` et non à l'appli, soit on crée un token dédié. Le token dédié est préférable : on peut le révoquer sans toucher aux autres. Ne pas *régénérer* un token existant : l'ancienne valeur cesserait de marcher et les autres applis ne se déploieraient plus.
+
+1. Créer un token fine-grained sur https://github.com/settings/personal-access-tokens/new (Settings, Developer settings, Personal access tokens, Fine-grained tokens) :
+   - **Token name** : `<appli> → kimsufi-infra (deploy)` ;
+   - **Expiration** : 1 an par exemple, **avec un rappel dans l'agenda** ;
+   - **Resource owner** : `kolok` ;
+   - **Repository access** : *Only select repositories*, uniquement `kolok/kimsufi-infra` ;
+   - **Repository permissions** : *Contents: Read and write*, la permission qu'exige l'API `dispatches`. *Metadata: Read* s'ajoute seule.
+
+   Copier la valeur `github_pat_…`, qui ne s'affiche qu'une fois, et la ranger dans le gestionnaire de mots de passe.
+2. L'enregistrer dans le dépôt de l'appli : `https://github.com/kolok/<appli>/settings/secrets/actions`, *New repository secret*, nom `INFRA_DISPATCH_TOKEN`. Ou depuis le poste, la valeur étant alors demandée sans passer par l'historique du shell :
+
+   ```bash
+   gh secret set INFRA_DISPATCH_TOKEN --repo kolok/<appli>
+   ```
+
+3. Vérifier en lançant une release à la main :
+
+   ```bash
+   gh workflow run release.yml --repo kolok/<appli>
+   ```
+
+   - Le log de l'étape *Trigger deployment* doit afficher `Deployment of <sha> requested.` S'il affiche `INFRA_DISPATCH_TOKEN not set`, le nom du secret est faux. Une erreur 403 ou 404 signifie que le token n'inclut pas `kimsufi-infra` ou qu'il lui manque *Contents: Read and write*.
+   - Un run de déploiement doit ensuite apparaître ici : `gh run list --repo kolok/kimsufi-infra --workflow <workflow>`, avec `deploy-app.yml` pour mydoc, `cosqua.yml` ou `quizz.yml`.
+
+À l'expiration, les releases continuent de publier l'image, mais le déploiement échoue à l'étape *Trigger deployment*. Créer alors un nouveau token et remplacer le secret (étapes 1 et 2).
 
 ---
 
@@ -199,7 +232,7 @@ Les autres actions du workflow : `logs` (200 dernières lignes), `restart`, et `
 1. Le paquet GHCR `kolok/mydoc` doit être **public**, ou donner accès en lecture au dépôt `kimsufi-infra` (Package settings, Manage Actions access).
 2. Premier déploiement : onglet Actions, « Déploiement mydoc (Kamal) », Run workflow, avec le **sha complet** du commit mydoc et la case **`setup`** cochée.
 3. Déploiements suivants :
-   - automatiques à chaque push sur `main` de mydoc, une fois `INFRA_DISPATCH_TOKEN` créé ;
+   - automatiques à chaque push sur `main` de mydoc, une fois `INFRA_DISPATCH_TOKEN` créé (voir [Token de déploiement automatique](#token-de-déploiement-automatique-infra_dispatch_token)) ;
    - ou à la main, avec le sha et sans `setup`.
 4. Revenir à une version précédente : relancer le workflow à la main avec le sha d'avant.
 
@@ -225,7 +258,7 @@ ssh deploy@ks docker exec -it mydoc-db psql -U mydoc mydoc
 1. DNS : des enregistrements A vers `54.39.105.226` pour `cosqua.oudard.org`, `cosqua.com` et `cosqua.fr`, **avant** le premier déploiement. Sinon, Let's Encrypt échoue.
 2. Le paquet GHCR `kolok/cosqua` doit être **public**, ou donner accès en lecture au dépôt `kimsufi-infra`.
 3. Premier déploiement : onglet Actions, « Déploiement cosqua (Kamal) », Run workflow, avec le **sha complet** du commit cosqua et la case **`setup`** cochée.
-4. Ensuite, créer `INFRA_DISPATCH_TOKEN` dans kolok/cosqua : chaque release sera alors déployée automatiquement.
+4. Ensuite seulement, créer `INFRA_DISPATCH_TOKEN` dans kolok/cosqua ([Token de déploiement automatique](#token-de-déploiement-automatique-infra_dispatch_token)) : chaque release sera alors déployée automatiquement.
 5. Super-admin, une seule fois : créer son compte sur `/signup`, puis le promouvoir :
 
    ```bash
@@ -257,7 +290,7 @@ ssh deploy@ks docker exec -it cosqua-db psql -U cosqua cosqua
 1. DNS : un enregistrement A `quizz.oudard.org` vers `54.39.105.226`, **avant** le premier déploiement.
 2. Le paquet GHCR `kolok/quizz` doit être **public**, ou donner accès en lecture au dépôt `kimsufi-infra`.
 3. Premier déploiement : onglet Actions, « Déploiement quizz (Kamal) », Run workflow, avec le **sha complet** du commit quizz et la case **`setup`** cochée.
-4. Ensuite, créer `INFRA_DISPATCH_TOKEN` dans kolok/quizz : chaque release sera alors déployée automatiquement.
+4. Ensuite seulement, créer `INFRA_DISPATCH_TOKEN` dans kolok/quizz ([Token de déploiement automatique](#token-de-déploiement-automatique-infra_dispatch_token)) : chaque release sera alors déployée automatiquement.
 5. Comptes : chacun crée le sien sur `/register` (inscription ouverte à tous). Les joueurs n'ont pas besoin de compte.
 
 Dépannage :
