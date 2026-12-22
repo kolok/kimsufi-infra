@@ -1,0 +1,110 @@
+name: Déploiement quizz (Kamal)
+
+on:
+  # Déclenché par le workflow Release de kolok/quizz (INFRA_DISPATCH_TOKEN).
+  repository_dispatch:
+    types: [deploy-quizz]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit de kolok/quizz à déployer (sha complet, image ghcr.io/kolok/quizz:<sha>)"
+        required: true
+      setup:
+        description: "Premier déploiement (kamal setup : proxy, Postgres, appli)"
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "quizz/**"
+      - ".github/workflows/quizz.yml"
+  pull_request:
+    paths:
+      - "quizz/**"
+      - ".github/workflows/quizz.yml"
+
+permissions:
+  contents: read
+  packages: read # GITHUB_TOKEN : lecture de ghcr.io/kolok/quizz
+
+env:
+  KAMAL_VERSION: "2.12.0"
+
+jobs:
+  # À chaque push ou pull request : vérifie seulement la config.
+  validate:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: quizz
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+      - name: kamal config
+        env:
+          QUIZZ_DB_PASSWORD: dummy
+        run: kamal config --version=validate > /dev/null && echo "Configuration valide"
+
+  deploy:
+    needs: validate
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'repository_dispatch'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency:
+      group: kimsufi
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: quizz
+    steps:
+      # En premier : le dossier quizz/ (working-directory par défaut) doit exister.
+      - uses: actions/checkout@v5
+
+      - name: Déterminer le commit
+        id: sha
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+          PAYLOAD_SHA: ${{ github.event.client_payload.sha }}
+        run: |
+          sha="${INPUT_SHA:-$PAYLOAD_SHA}"
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha invalide : '$sha' (attendu : 40 caractères hexadécimaux)"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Déploiement de kolok/quizz@$sha" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+      - run: gem install kamal -v "$KAMAL_VERSION" --no-document
+
+      - name: Charger la clé SSH
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$SSH_KNOWN_HOSTS" || { echo "::error::Secret SSH_KNOWN_HOSTS manquant"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          eval "$(ssh-agent -s)"
+          printf '%s\n' "$DEPLOY_SSH_KEY" | ssh-add -
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          echo "SSH_AGENT_PID=$SSH_AGENT_PID" >> "$GITHUB_ENV"
+
+      - name: kamal ${{ inputs.setup && 'setup' || 'deploy' }}
+        env:
+          SETUP: ${{ inputs.setup }}
+          SHA: ${{ steps.sha.outputs.sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          QUIZZ_DB_PASSWORD: ${{ secrets.QUIZZ_DB_PASSWORD }}
+        run: |
+          test -n "$QUIZZ_DB_PASSWORD" || { echo "::error::Secret QUIZZ_DB_PASSWORD manquant"; exit 1; }
+          if [ "$SETUP" = "true" ]; then
+            kamal setup --skip-push --version "$SHA"
+          else
+            kamal deploy --skip-push --version "$SHA"
+          fi

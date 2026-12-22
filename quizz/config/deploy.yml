@@ -1,0 +1,65 @@
+# quizz : serveur Node personnalisé (Next.js + Socket.IO) + Postgres.
+# Image ghcr.io/kolok/quizz:<sha> construite et publiée par le dépôt kolok/quizz
+# (workflow Release). Au démarrage, le conteneur applique les migrations Drizzle
+# en attente puis lance le serveur sur le port 3000 ; s'il échoue, le healthcheck
+# ne passe pas et Kamal garde l'ancienne version. Pas de seed : chacun crée son
+# compte sur /register.
+# Les parties en cours vivent en mémoire du conteneur : un déploiement les coupe.
+# Une seule instance, donc (pas d'adaptateur Socket.IO partagé).
+# Déployée ici avec `kamal deploy --skip-push --version <sha>` (workflow quizz.yml).
+service: quizz
+image: kolok/quizz
+
+servers:
+  web:
+    hosts:
+      - 54.39.105.226
+
+# Les WebSockets de Socket.IO (/socket.io) passent par kamal-proxy comme le reste.
+proxy:
+  host: quizz.oudard.org
+  ssl: true
+  app_port: 3000
+  healthcheck:
+    # Répond 200 seulement si l'appli joint la base.
+    path: /up
+    interval: 2
+
+# Premier démarrage : migrations + démarrage de Next.js.
+deploy_timeout: 120
+
+ssh:
+  user: deploy
+
+builder:
+  arch: amd64
+
+# Lecture de ghcr.io/kolok/quizz avec le GITHUB_TOKEN du
+# workflow (paquet public, ou accès accordé au dépôt kimsufi-infra).
+registry:
+  server: ghcr.io
+  username:
+    - KAMAL_REGISTRY_USERNAME
+  password:
+    - KAMAL_REGISTRY_PASSWORD
+
+env:
+  secret:
+    - DATABASE_URL
+
+accessories:
+  # Conteneur : quizz-db, joignable depuis l'appli sur le réseau kamal.
+  db:
+    image: postgres:17-alpine
+    host: 54.39.105.226
+    # Aucun port publié : la base n'est accessible que depuis le réseau Docker.
+    env:
+      clear:
+        POSTGRES_USER: quizz
+        POSTGRES_DB: quizz
+      secret:
+        - POSTGRES_PASSWORD
+    volumes:
+      - quizz_pg:/var/lib/postgresql/data
+    options:
+      restart: unless-stopped

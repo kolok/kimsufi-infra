@@ -64,6 +64,7 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `COSQUA_AUTH_SECRET` | secret | `openssl rand -base64 32` | 4 bis |
 | `COSQUA_ENCRYPTION_KEY` | secret | `openssl rand -base64 32`. **Ne jamais le changer** : les clés API des providers IA deviennent illisibles. | 4 bis |
 | `COSQUA_GITHUB_ID`, `COSQUA_GITHUB_SECRET`, `COSQUA_SMTP_HOST`, `COSQUA_SMTP_USER`, `COSQUA_SMTP_PASSWORD` | secrets | facultatifs : sans GitHub, le bouton est masqué ; sans SMTP, les liens de réinitialisation ne vont que dans les logs | 4 bis |
+| `QUIZZ_DB_PASSWORD` | secret | `openssl rand -hex 32` (il va dans une URL de connexion) | 4 ter |
 | `TECHI_DB_PASSWORD`, `TECHI_DB_ROOT_PASSWORD` | secrets | `openssl rand -hex 32` chacun | 5 |
 | `TECHI_WP_SALT_SEED` | secret | `openssl rand -hex 32`. Les 8 clés et salts de WordPress en sont dérivés. Le changer déconnecte tout le monde. | 5 |
 | `TECHI_TABLE_PREFIX` | secret | préfixe des tables du site d'origine (`$table_prefix`, souvent `wp_`) | 5 |
@@ -72,7 +73,7 @@ Dans Settings, puis Environments, `production`. Ne créer que ce dont la brique 
 | `BESZEL_AGENT_TOKEN` | secret | `openssl rand -hex 32`. Identifie l'agent auprès du hub ; le changer oblige à supprimer le système `ks` dans Beszel avant un `reboot` de l'agent. | 6 |
 | `DOZZLE_PASSWORD` | secret | mot de passe de l'utilisateur `admin` de Dozzle, haché par la CI au démarrage | 6 |
 
-Dans les dépôts **kolok/mydoc** et **kolok/cosqua** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
+Dans les dépôts **kolok/mydoc**, **kolok/cosqua** et **kolok/quizz** (Settings, Secrets and variables, Actions) : `INFRA_DISPATCH_TOKEN`, un token fine-grained limité à `kolok/kimsufi-infra`, avec la permission *Contents: Read and write*. Il permet au workflow Release de déclencher le déploiement. Il expire : noter la date.
 
 ---
 
@@ -242,6 +243,31 @@ ssh deploy@ks docker logs --tail 100 $(ssh deploy@ks docker ps -q --filter label
 ssh deploy@ks docker exec -it cosqua-db psql -U cosqua cosqua
 ```
 
+### 8 ter. quizz
+
+- L'image `ghcr.io/kolok/quizz:<sha>` est construite par le workflow Release du dépôt quizz, après une CI verte sur `main`.
+- Elle est déployée par [quizz.yml](.github/workflows/quizz.yml), avec la config [quizz/config/deploy.yml](quizz/config/deploy.yml).
+- Au démarrage, le conteneur applique les migrations Drizzle en attente (`scripts/migrate.ts`), puis lance le serveur Node (Next.js + Socket.IO). Si les migrations échouent, le healthcheck `/up` (qui interroge aussi la base) ne passe pas et l'ancienne version reste en service. Le seed n'est jamais lancé.
+- Conteneurs :
+  - `quizz-web-<sha>` : servi sur `https://quizz.oudard.org`, WebSockets compris (`/socket.io`) ;
+  - `quizz-db` : Postgres 17, sans port publié.
+- Volume : `quizz_pg`.
+- Les parties en cours vivent en mémoire du conteneur : **un déploiement coupe les parties en cours**. Éviter de livrer pendant un quiz. Les quiz et les rapports des parties terminées sont en base.
+
+1. DNS : un enregistrement A `quizz.oudard.org` vers `54.39.105.226`, **avant** le premier déploiement.
+2. Le paquet GHCR `kolok/quizz` doit être **public**, ou donner accès en lecture au dépôt `kimsufi-infra`.
+3. Premier déploiement : onglet Actions, « Déploiement quizz (Kamal) », Run workflow, avec le **sha complet** du commit quizz et la case **`setup`** cochée.
+4. Ensuite, créer `INFRA_DISPATCH_TOKEN` dans kolok/quizz : chaque release sera alors déployée automatiquement.
+5. Comptes : chacun crée le sien sur `/register` (inscription ouverte à tous). Les joueurs n'ont pas besoin de compte.
+
+Dépannage :
+
+```bash
+ssh deploy@ks docker ps --filter label=service=quizz
+ssh deploy@ks docker logs --tail 100 $(ssh deploy@ks docker ps -q --filter label=service=quizz --filter label=role=web)
+ssh deploy@ks docker exec -it quizz-db psql -U quizz quizz
+```
+
 ### 9. techilearned (WordPress)
 
 - Image construite par Kamal depuis [techilearned/Dockerfile](techilearned/Dockerfile) : WordPress 7.2, PHP 8.3, Apache, avec WP-CLI.
@@ -313,7 +339,7 @@ Mise en service, **une seule fois**, sans aucune étape dans l'interface de Besz
 5. Se connecter à `https://logs.oudard.org` avec l'utilisateur `admin` et `DOZZLE_PASSWORD`.
 6. Mot de passe de Dozzle : la CI le hache (bcrypt) au démarrage, et seul le hash part sur le serveur, dans `users.yml`. Pour le changer, modifier le secret, puis lancer **`reboot`** sur `logs`.
 7. Alertes, dans Beszel (Paramètres, Notifications, puis l'icône de cloche du système) : une URL de notification (e-mail SMTP, ntfy ou Telegram), puis des seuils, par exemple disque > 80 %, RAM > 90 % et système injoignable. Elles sont stockées dans le volume, pas dans le dépôt.
-8. Disponibilité, **hors du serveur** : le monitoring tombe avec lui. Sur UptimeRobot (offre gratuite) ou équivalent, surveiller `https://mydoc.oudard.org/login`, `https://cosqua.fr/login`, `https://techi-test.oudard.org` (puis `https://techilearned.com`) et `https://monitor.oudard.org`. Ce dernier sert d'indicateur « serveur en vie ».
+8. Disponibilité, **hors du serveur** : le monitoring tombe avec lui. Sur UptimeRobot (offre gratuite) ou équivalent, surveiller `https://mydoc.oudard.org/login`, `https://cosqua.fr/login`, `https://quizz.oudard.org/up`, `https://techi-test.oudard.org` (puis `https://techilearned.com`) et `https://monitor.oudard.org`. Ce dernier sert d'indicateur « serveur en vie ».
 
 Ensuite :
 
@@ -348,6 +374,8 @@ Une réinstallation **efface tout le disque** : conteneurs, bases, Garage et sau
 8. mydoc : workflow « Déploiement mydoc » avec `setup` coché, puis restauration de la base et du volume `mydoc_uploads` depuis la sauvegarde.
 
    Même chose pour cosqua : workflow « Déploiement cosqua » avec `setup` coché, puis restauration de la base `cosqua-db` depuis la sauvegarde (elle contient les comptes).
+
+   Et pour quizz : workflow « Déploiement quizz » avec `setup` coché, puis restauration de la base `quizz-db`.
 
 9. techilearned : workflow avec `setup` coché, puis `import.sh` avec le dump et le `wp-content` tirés de la sauvegarde.
 10. Monitoring, après mydoc, qui démarre kamal-proxy. Deux cas :
